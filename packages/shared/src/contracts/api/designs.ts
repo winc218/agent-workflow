@@ -1,5 +1,8 @@
 import { z } from 'zod';
 import {
+  DESIGN_IMPACT_LOOKUP_MAX_PATHS,
+  DESIGN_IMPACT_MAX_DEPTH,
+  DESIGN_IMPACT_MAX_ITEMS,
   DESIGN_INSTRUCTION_MAX_CHARS,
   DESIGN_MAX_SECTIONS,
   LIST_PAGE_DEFAULT,
@@ -7,12 +10,16 @@ import {
 } from '../../constants/limits.ts';
 import {
   designDepthSchema,
+  designFileChangeKindSchema,
   designLayoutStyleSchema,
   designReviewStateSchema,
   designRunKindSchema,
   designSectionKindSchema,
+  designStalenessStateSchema,
   designStatusSchema,
 } from '../../enums/design.ts';
+import { GitImpactClassification, gitImpactTargetKindSchema } from '../../enums/git.ts';
+import { permissionModeSchema } from '../../enums/system.ts';
 import { themeIdSchema } from '../../enums/ui.ts';
 import { designBlockSchema, designRelativePathSchema, designTitleSchema } from '../design/block.ts';
 import { designDiagramSchema } from '../design/diagram.ts';
@@ -20,6 +27,7 @@ import { designSymbolSchema } from '../design/file.ts';
 import { designReviewNoteSchema, designSourceSnapshotSchema } from '../design/snapshot.ts';
 import { designOutlineSectionSchema, designTemplateSchema, designTemplateSnapshotSchema } from '../design/template.ts';
 import { attemptSummarySchema } from './attempts.ts';
+import { inboxQuestionSchema } from './inbox.ts';
 import { modelChoiceSchema } from './knowledge.ts';
 
 const id = z.string().min(1);
@@ -28,6 +36,46 @@ const count = z.int().nonnegative();
 const instruction = z.string().trim().min(1).max(DESIGN_INSTRUCTION_MAX_CHARS);
 export const designSectionRefSchema = byId.extend({ sectionId: id });
 export const designTemplateRefSchema = z.object({ key: id });
+
+export const designStalenessSchema = z.strictObject({
+  state: designStalenessStateSchema,
+  reason: z.string().min(1).optional(),
+  baseSha: id.optional(),
+  headSha: id.optional(),
+  changedFilesCount: count,
+  affectedSectionIds: z.array(id),
+  changedPathsSample: z.array(z.string().min(1)),
+  changedFilesSample: z
+    .array(z.object({ relPath: designRelativePathSchema, kind: designFileChangeKindSchema }))
+    .optional(),
+});
+export type DesignStalenessDTO = z.infer<typeof designStalenessSchema>;
+
+export const lookupDesignImpactRequestSchema = byId.extend({
+  paths: z.array(designRelativePathSchema).max(DESIGN_IMPACT_LOOKUP_MAX_PATHS),
+});
+export type LookupDesignImpactRequest = z.infer<typeof lookupDesignImpactRequestSchema>;
+
+const designImpactCandidateSchema = z.strictObject({
+  targetKind: gitImpactTargetKindSchema,
+  targetId: id,
+  title: id,
+  relPath: designRelativePathSchema.optional(),
+  classification: z.enum([GitImpactClassification.Direct, GitImpactClassification.Indirect]),
+  distance: count.max(DESIGN_IMPACT_MAX_DEPTH),
+  sourcePath: id,
+});
+
+export const designImpactLookupSchema = z.strictObject({
+  designId: id,
+  snapshotSha: id.nullable(),
+  dirty: z.boolean(),
+  coverage: z.strictObject({ doneSections: count, totalSections: count }),
+  candidates: z.array(designImpactCandidateSchema).max(DESIGN_IMPACT_MAX_ITEMS),
+  uncoveredPaths: z.array(designRelativePathSchema).max(DESIGN_IMPACT_LOOKUP_MAX_PATHS),
+  truncated: z.boolean(),
+});
+export type DesignImpactLookupDTO = z.infer<typeof designImpactLookupSchema>;
 
 export const designSummarySchema = byId.extend({
   title: designTitleSchema,
@@ -78,6 +126,7 @@ export type DesignDiagramDTO = z.infer<typeof designDiagramDtoSchema>;
 export const designRunSchema = byId.extend({
   seq: z.int().positive(),
   kind: designRunKindSchema,
+  isIncremental: z.boolean().optional(),
   attempt: attemptSummarySchema,
   targetSectionIds: z.array(id),
   doneSectionIds: z.array(id),
@@ -93,6 +142,7 @@ export const designSchema = designSummarySchema.extend({
   theme: themeIdSchema,
   excludePatterns: z.array(z.string()),
   aiReviewEnabled: z.boolean(),
+  permissionMode: permissionModeSchema,
   templateSnapshot: designTemplateSnapshotSchema,
   sourceSnapshot: designSourceSnapshotSchema,
   outlineConfirmedAt: z.number().nullable(),
@@ -104,6 +154,8 @@ export const designSchema = designSummarySchema.extend({
   diagrams: z.array(designDiagramDtoSchema),
   runs: z.array(designRunSchema),
   activeRunId: id.nullable(),
+  continuationQuestion: inboxQuestionSchema.nullable(),
+  handoffPending: z.boolean(),
 });
 export type DesignDTO = z.infer<typeof designSchema>;
 
@@ -130,6 +182,7 @@ export const createDesignRequestSchema = z.object({
   layoutStyle: designLayoutStyleSchema.optional(),
   excludePatterns: z.array(z.string().trim().min(1)).optional(),
   aiReviewEnabled: z.boolean().optional(),
+  permissionMode: permissionModeSchema.optional(),
   theme: themeIdSchema.optional(),
 });
 export type CreateDesignRequest = z.infer<typeof createDesignRequestSchema>;
@@ -137,6 +190,7 @@ export const updateDesignRequestSchema = byId.extend({
   title: designTitleSchema.optional(),
   layoutStyle: designLayoutStyleSchema.optional(),
   aiReviewEnabled: z.boolean().optional(),
+  permissionMode: permissionModeSchema.optional(),
   theme: themeIdSchema.optional(),
 });
 export type UpdateDesignRequest = z.infer<typeof updateDesignRequestSchema>;
@@ -146,12 +200,22 @@ export const updateDesignOutlineRequestSchema = byId.extend({
 });
 export type UpdateDesignOutlineRequest = z.infer<typeof updateDesignOutlineRequestSchema>;
 export const reviseDesignOutlineRequestSchema = byId.extend({
+  generateAfterPlanning: z.boolean().optional(),
   instruction: instruction.optional(),
   model: modelChoiceSchema,
 });
 export type ReviseDesignOutlineRequest = z.infer<typeof reviseDesignOutlineRequestSchema>;
 export const generateDesignRequestSchema = byId.extend({ sectionId: id.optional(), model: modelChoiceSchema });
 export type GenerateDesignRequest = z.infer<typeof generateDesignRequestSchema>;
+export const incrementalUpdateDesignRequestSchema = byId.extend({
+  sectionIds: z
+    .array(id)
+    .min(1)
+    .max(DESIGN_MAX_SECTIONS)
+    .refine((ids) => new Set(ids).size === ids.length),
+  instruction: instruction.optional(),
+});
+export type IncrementalUpdateDesignRequest = z.infer<typeof incrementalUpdateDesignRequestSchema>;
 export const reviseDesignSectionRequestSchema = designSectionRefSchema.extend({
   instruction,
   focusPath: designRelativePathSchema.optional(),

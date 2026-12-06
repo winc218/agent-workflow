@@ -15,6 +15,7 @@ import {
   type BrowserTestSubmitTool,
   ErrorCode,
   type FunctionalTestNode,
+  isDesignAttemptKind,
   isTerminalState,
   type McpToolName,
   type ModelEffort,
@@ -25,7 +26,7 @@ import {
   type RecallInput,
   type RecallOutput,
   RoleBaseAgent,
-  type SessionAgent,
+  SessionAgent,
   type SkillSnapshot,
   TaskEventEntity,
   type TranscriptPage,
@@ -52,6 +53,7 @@ import {
   type AttemptSignal,
   type AttemptStateDeps,
   createAttemptState,
+  type DesignContinuation,
   errorOf,
   hasPendingEndCommand,
   type LiveSession,
@@ -60,11 +62,18 @@ import {
 
 const SESSION_COMMAND_CLEANUP_TIMEOUT_MS = 5_000;
 
-import { grantKey, type PermissionReviewer, scopedRules, type TaskPermissionPolicy } from '../permissions/index.ts';
+import {
+  grantKey,
+  type PermissionReviewer,
+  type ReadonlyPermissionPolicy,
+  scopedRules,
+  type TaskPermissionPolicy,
+} from '../permissions/index.ts';
 export type AttemptsServiceDeps = AttemptStateDeps & {
   permissionReviewer: PermissionReviewer;
   effortsForRole(id: string | null): ModelEffort[];
   taskPolicy(id: string): TaskPermissionPolicy;
+  readonlyPolicy(kind: AttemptKind, id: string): ReadonlyPermissionPolicy | undefined;
   taskSkills(taskId: string): SkillSnapshot[];
   settings: SettingsService;
   prompts: Prompts;
@@ -100,6 +109,8 @@ export type StartAttemptInput = {
   web?: boolean;
   browserTestSubmit?: BrowserTestSubmitTool;
   functionalTestNode?: FunctionalTestNode;
+  designDatabaseMetadata?: boolean;
+  designContinuation?: DesignContinuation;
   delegation?: { parentAttemptId: string; commit: string };
 };
 
@@ -110,7 +121,13 @@ export type ResumeInput = {
   functionalTest?: boolean;
 };
 
-type ContinueInput = { id?: string; prompt: string; model?: string | null; kind?: AttemptKind } & ResumeInput;
+type ContinueInput = {
+  id?: string;
+  prompt: string;
+  model?: string | null;
+  kind?: AttemptKind;
+  web?: boolean;
+} & ResumeInput;
 
 /** Attempt lifecycle (09 §4) and the session protocol (12 §4); opencode-driven end conditions are in the reactions. */
 export function createAttemptsService(deps: AttemptsServiceDeps) {
@@ -178,6 +195,7 @@ export function createAttemptsService(deps: AttemptsServiceDeps) {
   }
 
   function usesSessionCommands(attempt: Attempt, agent: string): boolean {
+    if (isDesignAttemptKind(attempt.kind)) return agent === OPENCODE_AGENT_NAME[SessionAgent.Designer];
     return (
       attempt.taskId !== null &&
       attempt.kind === AttemptKind.Execute &&
@@ -188,7 +206,10 @@ export function createAttemptsService(deps: AttemptsServiceDeps) {
   /** Registers the session as ours, with the attempt timeout running. */
   function track(
     attempt: Attempt,
-    session: Pick<LiveSession, 'attemptId' | 'taskId' | 'sessionId' | 'directory' | 'agent' | 'model' | 'system'>,
+    session: Pick<
+      LiveSession,
+      'attemptId' | 'taskId' | 'sessionId' | 'directory' | 'agent' | 'model' | 'system' | 'designContinuation'
+    >,
     parked: boolean,
     submitTool: McpToolName | null = ATTEMPT_SUBMIT_TOOL[attempt.kind],
   ): LiveSession {
@@ -307,6 +328,8 @@ export function createAttemptsService(deps: AttemptsServiceDeps) {
       checkCommands: input.checkCommands,
       web: input.web,
       browserTestSubmit: input.browserTestSubmit,
+      designKind: isDesignAttemptKind(input.kind) ? input.kind : undefined,
+      designDatabaseMetadata: input.designDatabaseMetadata,
       functionalTestNode: input.functionalTestNode,
       offline: settings.get('network.offline'),
       allowedBash: input.projectId === null ? [] : projects.allowedBash(input.projectId),
@@ -345,6 +368,7 @@ export function createAttemptsService(deps: AttemptsServiceDeps) {
         agent,
         model: input.model === null ? undefined : parseModelRef(input.model),
         system: input.system,
+        designContinuation: input.designContinuation,
       },
       false,
       input.browserTestSubmit ?? ATTEMPT_SUBMIT_TOOL[input.kind],
@@ -400,7 +424,23 @@ export function createAttemptsService(deps: AttemptsServiceDeps) {
     const attempt = mustFind(id);
     // Cancelled while waiting.
     if (attempt.status !== AttemptStatus.Starting) return toDto(attempt);
-    await restorePermissionRules(attempt, input);
+    if (input.agent === SessionAgent.Researcher) {
+      try {
+        await opencode.setPermissions({
+          sessionId,
+          directory: attempt.directory,
+          permission: sessionPermissionRules(input.agent, settings.get('ai.bashPolicy'), {
+            web: input.web,
+            offline: settings.get('network.offline'),
+          }),
+        });
+      } catch (error) {
+        const current = mustFind(id);
+        return toDto(
+          current.status === AttemptStatus.Starting ? move(current, AttemptEvent.StartFailed, errorOf(error)) : current,
+        );
+      }
+    } else await restorePermissionRules(attempt, input);
     if (mustFind(id).status !== AttemptStatus.Starting) return toDto(mustFind(id));
     const session = track(
       attempt,
@@ -540,7 +580,17 @@ export function createAttemptsService(deps: AttemptsServiceDeps) {
     async recall(attempt: AttemptDTO, input: RecallInput, signal?: AbortSignal): Promise<RecallOutput> {
       if (attempt.opencodeSessionId === null)
         throw new AppError(ErrorCode.McpAttemptUnresolved, 'Attempt has no physical session');
-      return recallPage(opencode, attempt.opencodeSessionId, attempt.directory, input, signal);
+      return recallPage(
+        opencode,
+        {
+          sessionId: attempt.opencodeSessionId,
+          directory: attempt.directory,
+          kind: 'attempt',
+          agent: state.sessionOf(attempt.id)?.agent,
+        },
+        input,
+        signal,
+      );
     },
     hasActiveDirectory: repo.hasActiveDirectory,
     contextOwner(sessionId: string, directory: string) {
@@ -722,27 +772,31 @@ export function createAttemptsService(deps: AttemptsServiceDeps) {
      * else; while it is still working the answer waits for its next idle. After a restart the persisted session is
      * re-attached. An attempt that already ended keeps the answer only in the task context.
      */
-    async deliverAnswer(attemptId: string, text: string, resume: ResumeInput): Promise<void> {
+    async deliverAnswer(attemptId: string, text: string, restore: () => ResumeInput): Promise<void> {
       const attempt = mustFind(attemptId);
       if (attempt.status !== AttemptStatus.Running || attempt.opencodeSessionId === null) return;
-      if (!state.sessionOf(attemptId)) await restorePermissionRules(attempt, resume);
-      if (mustFind(attemptId).status !== AttemptStatus.Running) return;
-      const session =
-        state.sessionOf(attemptId) ??
-        track(
-          attempt,
-          {
-            attemptId,
-            taskId: attempt.taskId,
-            sessionId: attempt.opencodeSessionId,
-            directory: attempt.directory,
-            agent: resume.functionalTest ? OPENCODE_FUNCTIONAL_TEST_AGENT : OPENCODE_AGENT_NAME[resume.agent],
-            model: attempt.model === null ? undefined : parseModelRef(attempt.model),
-            system: resume.system,
-          },
-          true,
-          null,
-        );
+      let session = state.sessionOf(attemptId);
+      if (!session) {
+        const resume = restore();
+        await restorePermissionRules(attempt, resume);
+        if (mustFind(attemptId).status !== AttemptStatus.Running) return;
+        session =
+          state.sessionOf(attemptId) ??
+          track(
+            attempt,
+            {
+              attemptId,
+              taskId: attempt.taskId,
+              sessionId: attempt.opencodeSessionId,
+              directory: attempt.directory,
+              agent: resume.functionalTest ? OPENCODE_FUNCTIONAL_TEST_AGENT : OPENCODE_AGENT_NAME[resume.agent],
+              model: attempt.model === null ? undefined : parseModelRef(attempt.model),
+              system: resume.system,
+            },
+            true,
+            null,
+          );
+      }
       session.pendingAnswers.push(text);
       reactions.resume(session);
     },
@@ -755,6 +809,12 @@ export function createAttemptsService(deps: AttemptsServiceDeps) {
       scope?: 'task' | 'project',
     ): Promise<void> {
       const attempt = mustFind(attemptId);
+      if (
+        (attempt.kind === AttemptKind.Research ||
+          (isDesignAttemptKind(attempt.kind) && payload.permission === BASH_PERMISSION)) &&
+        reply === PermissionDecision.Always
+      )
+        reply = PermissionDecision.Once;
       const scoped = attempt.permissionBaseline !== null || payload.bashGrant !== undefined;
       if (
         scope &&

@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import type { Socket } from 'node:net';
 import { join } from 'node:path';
 import {
   BUILTIN_INITIATIVE_TEMPLATES,
@@ -10,15 +11,19 @@ import {
 } from '@aw/builtin';
 import {
   AppError,
+  AttemptKind,
   DB_QUERY_TIMEOUT_MS,
   ErrorCode,
   getAssistantContextOp,
   getAttemptContextOp,
+  isDesignAttemptKind,
   isTerminalState,
   MCP_ASSISTANT_PATH,
   MCP_EXEC_PATH,
+  McpToolName,
   type ModelEffort,
   modelEfforts,
+  OPENCODE_ASSISTANT_AGENT,
   RuntimeStatus,
   ServerEventType,
   TASK_STATUSES,
@@ -63,10 +68,12 @@ import { createDebugModule } from './modules/debug/index.ts';
 import { createDecksModule, type DecksService } from './modules/decks/index.ts';
 import { createDeliveryModule } from './modules/delivery/index.ts';
 import {
-  createDesignSubmissions,
   createDesignsModule,
   createDesignsRepo,
+  createReadyDesignKnowledgeReader,
+  createReviewKnowledgeReader,
   type DesignsService,
+  renderProjectDesignContext,
   syncBuiltinDesignTemplates,
 } from './modules/designs/index.ts';
 import { createDocumentProcessor } from './modules/document-processor/index.ts';
@@ -78,13 +85,18 @@ import { createImageAnalysis } from './modules/image-analysis/index.ts';
 import { createInboxModule, type InboxService } from './modules/inbox/index.ts';
 import { createInitiativesModule, type InitiativesService } from './modules/initiatives/index.ts';
 import { createInsightsModule } from './modules/insights/index.ts';
-import { createKnowledgeModule, type KnowledgeService } from './modules/knowledge/index.ts';
+import {
+  createKnowledgeModule,
+  type KnowledgeService,
+  readKnowledgePermissionPolicy,
+} from './modules/knowledge/index.ts';
 import { createMcpModule } from './modules/mcp/index.ts';
 import { createModelSlotsModule } from './modules/model-slots/index.ts';
 import { createNetworkModule, validateNetworkSettings } from './modules/network/index.ts';
 import { createNodesModule, type NodesService } from './modules/nodes/index.ts';
 import { createOffice } from './modules/office/index.ts';
 import {
+  type ContextOwner,
   createBudgetSnapshots,
   createContextInspector,
   createContextSummaries,
@@ -96,8 +108,9 @@ import {
   type OpencodeRuntime,
   opencodeLaunchEnv,
   registerContextRoutes,
+  visibleRecallTool,
 } from './modules/opencode/index.ts';
-import { createPermissionReviewer } from './modules/permissions/index.ts';
+import { createPermissionReviewer, type ReadonlyPermissionPolicy } from './modules/permissions/index.ts';
 import { createPlansModule } from './modules/plans/index.ts';
 import { createPreviewsModule, type PreviewsService } from './modules/previews/index.ts';
 import { createProjectModules, runIdeaAcceptance } from './modules/project-modules/index.ts';
@@ -207,6 +220,27 @@ export async function buildApp(config: AppConfig, deps: AppDeps = {}): Promise<A
   const server = Fastify({
     loggerInstance: fastifyLog,
     logController: new LogController({ disableRequestLogging: true }),
+  });
+  // Chromium 可能只建立 TCP 预连接。Node 的 HTTP 空闲连接回收不会关闭从未发出请求的连接。
+  const preconnections = new Set<Socket>();
+  let closingListener = false;
+  server.server.on('connection', (socket) => {
+    if (closingListener) {
+      socket.destroy();
+      return;
+    }
+    preconnections.add(socket);
+    const forget = () => {
+      preconnections.delete(socket);
+      socket.off('close', forget);
+      socket.off('data', forget);
+    };
+    socket.once('close', forget);
+    socket.once('data', forget);
+  });
+  // 已开始的响应继续发送。它完成后才变为空闲连接，此时 Node 首次 closeIdleConnections 已经返回。
+  server.addHook('onResponse', async () => {
+    if (closingListener) server.server.closeIdleConnections();
   });
   server.addHook('onClose', async () => database.close());
   registerTokenAuth(server, config.apiToken);
@@ -438,6 +472,11 @@ export async function buildApp(config: AppConfig, deps: AppDeps = {}): Promise<A
     permissionReviewer,
     effortsForRole: (id) => modelEfforts(settings.service.getAll(), id ? roles.service.get(id) : undefined),
     taskPolicy: (id) => readTaskPermissionPolicy(database.db, id),
+    readonlyPolicy: (kind, id): ReadonlyPermissionPolicy | undefined => {
+      if (isDesignAttemptKind(kind)) return designs.permissionPolicy(id);
+      if (kind === AttemptKind.Research) return readKnowledgePermissionPolicy(database.db, id);
+      return undefined;
+    },
     sessions,
     taskSkills: (id) => readTaskSkills(database.db, id),
     db: database.db,
@@ -547,7 +586,11 @@ export async function buildApp(config: AppConfig, deps: AppDeps = {}): Promise<A
   });
   server.addHook('onReady', () => projectModules.recover());
   server.addHook('preClose', () => projectModules.stopAll());
+  const readyDesignKnowledge = createReadyDesignKnowledgeReader(designsRepo, attempts.service);
+  const projectDesignContext = (projectId: string, targetSha: string | null) =>
+    renderProjectDesignContext(readyDesignKnowledge.read(projectId, targetSha), targetSha);
   const nodes = createNodesModule({
+    projectDesignContext,
     runIdeaCheck: (ctx, changedPaths, signal) =>
       runIdeaAcceptance({ worktreePath: ctx.directory, repoPath: ctx.repoPath, changedPaths, clock, env, signal }),
     runBrowserCase: (attempt, test, signal) => {
@@ -579,6 +622,7 @@ export async function buildApp(config: AppConfig, deps: AppDeps = {}): Promise<A
     locks,
   });
   const knowledge = createKnowledgeModule({
+    projectDesignContext: (projectId) => projectDesignContext(projectId, null),
     db: database.db,
     unit,
     clock,
@@ -592,6 +636,8 @@ export async function buildApp(config: AppConfig, deps: AppDeps = {}): Promise<A
     browser: browser.service,
   });
   const gitReviews = createGitReviewsModule({
+    designs: designsRepo,
+    readKnowledge: createReviewKnowledgeReader(designsRepo),
     db: database.db,
     unit,
     clock,
@@ -633,6 +679,7 @@ export async function buildApp(config: AppConfig, deps: AppDeps = {}): Promise<A
     databases: databases.service,
     knowledge: knowledge.service,
     gitReviews: gitReviews.service,
+    readyDesignKnowledge,
     locks,
     dataDir: config.dataDir,
   });
@@ -683,6 +730,8 @@ export async function buildApp(config: AppConfig, deps: AppDeps = {}): Promise<A
     tasks: tasks.service,
   });
   const initiatives = createInitiativesModule({
+    projectDesignContext,
+    hasReadyDesign: readyDesignKnowledge.hasReadyDesign,
     db: database.db,
     unit,
     events,
@@ -699,20 +748,6 @@ export async function buildApp(config: AppConfig, deps: AppDeps = {}): Promise<A
   });
   // Built-in composition templates of this app version, like the built-in workflows (34 §15.3).
   initiatives.service.templates.syncBuiltin(BUILTIN_INITIATIVE_TEMPLATES);
-  const decks = createDecksModule({
-    db: database.db,
-    unit,
-    clock,
-    attempts: attempts.service,
-    projects: projects.service,
-    tasks: tasks.service,
-    knowledge: knowledge.service,
-    browser: browser.service,
-    inbox: inbox.service,
-    settings: settings.service,
-    prompts,
-    dataDir: config.dataDir,
-  });
   const scheduler = createScheduler({
     tasks: tasks.service,
     nodes: nodes.service,
@@ -771,6 +806,7 @@ export async function buildApp(config: AppConfig, deps: AppDeps = {}): Promise<A
   const debug = createDebugModule({ attempts: attempts.service, settings: settings.service, prompts });
   const designs = createDesignsModule({
     repo: designsRepo,
+    databases: databases.service,
     attempts: attempts.service,
     projects: projects.service,
     inbox: inbox.service,
@@ -783,12 +819,21 @@ export async function buildApp(config: AppConfig, deps: AppDeps = {}): Promise<A
     prompts,
   });
   server.addHook('preClose', async () => designs.service.close());
-  const designSubmissions = createDesignSubmissions({
-    repo: designsRepo,
-    attempts: attempts.service,
-    projects: projects.service,
+  const decks = createDecksModule({
+    db: database.db,
     unit,
     clock,
+    attempts: attempts.service,
+    projects: projects.service,
+    tasks: tasks.service,
+    knowledge: knowledge.service,
+    design: designs.service.get,
+    gitReview: gitReviews.service.get,
+    browser: browser.service,
+    inbox: inbox.service,
+    settings: settings.service,
+    prompts,
+    dataDir: config.dataDir,
   });
   const mcp = createMcpModule({
     databaseInvestigations,
@@ -801,7 +846,7 @@ export async function buildApp(config: AppConfig, deps: AppDeps = {}): Promise<A
     debug: debug.service,
     knowledge: knowledge.service,
     decks: decks.service,
-    designSubmissions,
+    designSubmissions: designs.submissions,
     gitReviews: gitReviews.service,
     commitDrafts: gitReviews.drafts,
     team: team.service,
@@ -847,6 +892,16 @@ export async function buildApp(config: AppConfig, deps: AppDeps = {}): Promise<A
     mcpSizes.set(key, size);
     return size;
   }
+  async function currentRecallTool(owner: ContextOwner, sessionId: string, directory: string, messageAgent?: string) {
+    const permitted =
+      owner.kind === 'attempt'
+        ? mcp.registry.permits(McpToolName.Recall, attempts.service.get(owner.id))
+        : assistant.registry.permits(McpToolName.Recall);
+    if (!permitted) return undefined;
+    const agent =
+      messageAgent ?? (owner.kind === 'attempt' ? attempts.service.liveAgentOf(owner.id) : OPENCODE_ASSISTANT_AGENT);
+    return visibleRecallTool(opencode, { kind: owner.kind, sessionId, directory, agent });
+  }
   const inspectContext = createContextInspector(
     opencode,
     snapshots,
@@ -854,6 +909,7 @@ export async function buildApp(config: AppConfig, deps: AppDeps = {}): Promise<A
     prompts,
     mcpToolBytes,
     (directory) => contextEnabled() && directoryManaged(directory),
+    currentRecallTool,
   );
   const stopWatchingContext = opencode.subscribe((event) => {
     if (event.type === OpencodeEventType.Compacted || event.type === OpencodeEventType.Deleted)
@@ -863,6 +919,7 @@ export async function buildApp(config: AppConfig, deps: AppDeps = {}): Promise<A
     stopWatchingContext();
   });
   registerContextRoutes(server, {
+    recallTool: currentRecallTool,
     manage: (owner, sessionId, model) =>
       owner.kind === 'attempt'
         ? attempts.service.manageContext(sessionId, model)
@@ -924,6 +981,9 @@ export async function buildApp(config: AppConfig, deps: AppDeps = {}): Promise<A
   ];
   const activeTaskStatuses = TASK_STATUSES.filter((s) => !isTerminalState(taskMachine, s));
   const assistant = createAssistantModule({
+    functionalTests: functionalTests.service,
+    inbox: inbox.service,
+    designs: designs.service,
     permissionReviewer,
     databaseInvestigations,
     sessions,
@@ -979,6 +1039,10 @@ export async function buildApp(config: AppConfig, deps: AppDeps = {}): Promise<A
   initiatives.service.recover();
 
   if (config.webDir !== undefined) await server.register(fastifyStatic, { root: config.webDir });
+  server.addHook('preClose', async () => {
+    closingListener = true;
+    for (const socket of preconnections) socket.destroy();
+  });
   return {
     server,
     events,

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import {
   APPROVER_ROLE_KEY,
@@ -28,11 +28,38 @@ import {
 } from '../opencode/index.ts';
 import type { RolesService } from '../roles/index.ts';
 import type { SettingsService } from '../settings/index.ts';
+import { readonlyBashFiles } from './readonly-bash.ts';
 
 export type TaskPermissionPolicy = { mode: PermissionMode; intent: string; checkCommand: string | null };
+export type ReadonlyPermissionPolicy = {
+  mode: PermissionMode;
+  intent: string;
+  canReadFile: ((relativePath: string) => boolean) | null;
+};
 
 type Asked = Extract<OpencodeEvent, { type: typeof OpencodeEventType.PermissionAsked }>;
 type Call = Extract<OpencodeEvent, { type: typeof OpencodeEventType.Tool }>;
+type RestrictedMode = Exclude<PermissionMode, typeof PermissionMode.Full>;
+type Approval = { reply?: PermissionDecision; reason?: string; bashGrant?: BashGrant | null };
+
+/** 所有可审批请求先使用所属对话、任务或设计的档位；完全访问只答复本次请求。 */
+export function decidePermission(
+  mode: PermissionMode,
+  assess: (mode: RestrictedMode) => Approval | Promise<Approval>,
+): Approval | Promise<Approval> {
+  return mode === PermissionMode.Full ? { reply: PermissionDecision.Once } : assess(mode);
+}
+
+type NativePolicy =
+  | Pick<ReadonlyPermissionPolicy, 'canReadFile'>
+  | {
+      mutable: boolean;
+      checkCommand?: string | null;
+      owner: { taskId: string; projectId: string | null } | { conversationId: string };
+      sessionAllowed: boolean;
+      baselineRules: PermissionRule[];
+    };
+
 const reviewSchema = z
   .object({ decision: z.enum(['once', 'ask']), reason: z.string().trim().min(1).max(400) })
   .strict();
@@ -108,8 +135,7 @@ async function testEvidence(root: string, command: string, configured: string | 
 
 const simpleQuery = /^(?:pwd|ls(?: -[alh]{1,3})?|node --version|git (?:status(?: --short)?|rev-parse HEAD))$/u;
 
-/** 授权卡记录请求出现时的证据。再次调用时重新读取入口，用户点击期间改过文件也不会放宽下一次授权。 */
-async function bashGrantFor(event: Asked, call: Call | undefined, root: string): Promise<BashGrant | null> {
+async function localBashCall(event: Asked, call: Call | undefined, root: string) {
   if (
     event.permission !== 'bash' ||
     !event.patterns.length ||
@@ -129,6 +155,63 @@ async function bashGrantFor(event: Asked, call: Call | undefined, root: string):
   const directory = await realpath(resolve(root, workdir ?? '.'));
   const sub = relative(base, directory);
   if (isAbsolute(sub) || sub.split(sep).includes('..')) return null;
+  return { directory, relativeDirectory: sub || '.', command, timeout: call.input.timeout };
+}
+
+const researchPathErrors = new Set(['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP']);
+
+async function readonlyQuery(
+  event: Asked,
+  call: Call | undefined,
+  root: string,
+  canReadFile: ReadonlyPermissionPolicy['canReadFile'],
+) {
+  if (canReadFile === null) return null;
+  try {
+    const local = await localBashCall(event, call, root);
+    if (!local) return null;
+    const repository = await realpath(root);
+    if ((await realpath(event.directory)) !== repository) return null;
+    const { command, directory } = local;
+    if (/^git --no-optional-locks rev-parse (?:HEAD|--show-toplevel|--is-inside-work-tree)$/u.test(command))
+      return local;
+    const workdir = call?.input.workdir;
+    if (typeof workdir === 'string' && workdir.split(/[/\\]/u).includes('..')) return null;
+    const files = readonlyBashFiles(command);
+    if (!files) return null;
+    for (const file of files) {
+      const requested = resolve(directory, file);
+      const target = await realpath(requested);
+      for (const path of [requested, target]) {
+        const sub = relative(repository, path);
+        const segments = sub.split(sep);
+        if (
+          isAbsolute(sub) ||
+          segments.some((part) => part === '..' || part.toLowerCase() === '.git') ||
+          !canReadFile(segments.join('/'))
+        )
+          return null;
+      }
+      if (!(await stat(target)).isFile()) return null;
+    }
+    return local;
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      'code' in error &&
+      typeof error.code === 'string' &&
+      researchPathErrors.has(error.code)
+    )
+      return null;
+    throw error;
+  }
+}
+
+/** 授权卡记录请求出现时的证据。再次调用时重新读取入口，用户点击期间改过文件也不会放宽下一次授权。 */
+async function bashGrantFor(event: Asked, call: Call | undefined, root: string): Promise<BashGrant | null> {
+  const local = await localBashCall(event, call, root);
+  if (!local) return null;
+  const { directory, relativeDirectory, command, timeout } = local;
   let entry = command;
   let manifest: string | undefined;
   const [program, ...args] = command.split(' ');
@@ -155,9 +238,9 @@ async function bashGrantFor(event: Asked, call: Call | undefined, root: string):
     if (contents === undefined) return null;
   }
   const fingerprint = createHash('sha256')
-    .update(JSON.stringify([manifest, entry, contents, event.patterns, call.input.timeout ?? null]))
+    .update(JSON.stringify([manifest, entry, contents, event.patterns, timeout ?? null]))
     .digest('hex');
-  return { directory, relativeDirectory: sub || '.', command, fingerprint };
+  return { directory, relativeDirectory, command, fingerprint };
 }
 
 async function reviewable(
@@ -253,66 +336,87 @@ export function createPermissionReviewer(deps: {
   return {
     review,
     remember: grants.remember,
-    async native(input: {
+    native(input: {
       event: Asked;
-      call: Call | undefined;
+      loadCall(): Promise<Call | undefined>;
       directory: string;
       intent: string;
       mode: PermissionMode;
-      mutable: boolean;
-      checkCommand?: string | null;
-      owner: { taskId: string; projectId: string | null } | { conversationId: string };
-      sessionAllowed: boolean;
-      baselineRules: PermissionRule[];
+      policy: NativePolicy;
       signal: AbortSignal;
       parentSignal: AbortSignal;
-    }) {
-      input.signal.throwIfAborted();
-      const { event, mode, mutable } = input;
-      const regular = mutable && mutableTools.some((tool) => tool === event.permission);
-      const legacy = regular ? baseline(event, input.baselineRules) : 'ask';
-      if (mode === PermissionMode.Full && regular) return { reply: PermissionDecision.Once };
-      if (legacy === 'deny') return { reply: PermissionDecision.Reject };
-      const bashGrant =
-        event.permission === 'bash' &&
-        (mutable || (typeof input.call?.input.command === 'string' && simpleQuery.test(input.call.input.command)))
-          ? await bashGrantFor(event, input.call, input.directory).catch(() => null)
-          : null;
-      if (bashGrant) {
-        const owner = input.owner;
-        const permitted =
-          'conversationId' in owner
-            ? grants.permits('conversationId', owner.conversationId, bashGrant)
-            : grants.permits('taskId', owner.taskId, bashGrant) ||
-              (owner.projectId !== null && grants.permits('projectId', owner.projectId, bashGrant));
-        if (permitted) return { reply: PermissionDecision.Once, reason: '命中你已记住的 Bash 授权。' };
-      }
-      if (mode === PermissionMode.Ask) {
-        if (input.sessionAllowed && event.permission !== 'bash') return { reply: PermissionDecision.Once };
-        if (legacy === 'allow' && event.callId !== undefined) return { reply: PermissionDecision.Once };
-        return { bashGrant };
-      }
-      if (mode !== PermissionMode.Assisted) return { bashGrant };
-      const evidence =
-        mutable &&
-        (await reviewable(event, input.call, input.directory, input.intent, input.checkCommand).catch(() => false));
-      if (!evidence) return { bashGrant, reason: '操作影响需要用户确认。' };
-      const result = await review(
-        input.intent,
-        {
-          directory: input.directory,
-          permission: event.permission,
-          patterns: event.patterns,
-          tool: input.call?.tool,
-          arguments: input.call?.input,
-          ...(typeof evidence === 'object' ? { verifiedTest: evidence } : {}),
-        },
-        input.parentSignal,
-        input.signal,
-      );
-      return result.decision === 'once'
-        ? { reply: PermissionDecision.Once, reason: result.reason }
-        : { bashGrant, reason: result.reason };
+    }): Approval | Promise<Approval> {
+      const { event, directory, intent, policy, signal, parentSignal } = input;
+      signal.throwIfAborted();
+      return decidePermission(input.mode, async (mode) => {
+        if ('canReadFile' in policy) {
+          if (mode !== PermissionMode.Assisted || event.permission !== 'bash') return {};
+          const call = await input.loadCall();
+          const local = await readonlyQuery(event, call, directory, policy.canReadFile);
+          if (!local) return {};
+          const result = await review(
+            intent,
+            {
+              directory: local.directory,
+              permission: event.permission,
+              patterns: event.patterns,
+              tool: call?.tool,
+              arguments: call?.input,
+            },
+            parentSignal,
+            signal,
+          );
+          return result.decision === 'once'
+            ? { reply: PermissionDecision.Once, reason: result.reason }
+            : { reason: result.reason };
+        }
+        const { mutable } = policy;
+        if (!mutable && mode === PermissionMode.Ask && event.permission !== 'bash') return {};
+        const regular = mutable && mutableTools.some((tool) => tool === event.permission);
+        const legacy = regular ? baseline(event, policy.baselineRules) : 'ask';
+        if (legacy === 'deny') return { reply: PermissionDecision.Reject };
+        const call =
+          mode === PermissionMode.Assisted || event.permission === 'bash' ? await input.loadCall() : undefined;
+        const bashGrant =
+          event.permission === 'bash' &&
+          (mutable || (typeof call?.input.command === 'string' && simpleQuery.test(call.input.command)))
+            ? await bashGrantFor(event, call, input.directory).catch(() => null)
+            : null;
+        if (bashGrant) {
+          const owner = policy.owner;
+          const permitted =
+            'conversationId' in owner
+              ? grants.permits('conversationId', owner.conversationId, bashGrant)
+              : grants.permits('taskId', owner.taskId, bashGrant) ||
+                (owner.projectId !== null && grants.permits('projectId', owner.projectId, bashGrant));
+          if (permitted) return { reply: PermissionDecision.Once, reason: '命中你已记住的 Bash 授权。' };
+        }
+        if (mode === PermissionMode.Ask) {
+          if (policy.sessionAllowed && event.permission !== 'bash') return { reply: PermissionDecision.Once };
+          if (legacy === 'allow' && event.callId !== undefined) return { reply: PermissionDecision.Once };
+          return { bashGrant };
+        }
+        const evidence =
+          mutable &&
+          (await reviewable(event, call, input.directory, input.intent, policy.checkCommand).catch(() => false));
+        if (!evidence) return { bashGrant, reason: '操作影响需要用户确认。' };
+        const result = await review(
+          input.intent,
+          {
+            directory: input.directory,
+            permission: event.permission,
+            patterns: event.patterns,
+            tool: call?.tool,
+            arguments: call?.input,
+            ...(typeof evidence === 'object' ? { verifiedTest: evidence } : {}),
+          },
+          input.parentSignal,
+          input.signal,
+        );
+        return result.decision === 'once'
+          ? { reply: PermissionDecision.Once, reason: result.reason }
+          : { bashGrant, reason: result.reason };
+      });
     },
   };
 }

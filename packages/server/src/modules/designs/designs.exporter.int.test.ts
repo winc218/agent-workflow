@@ -9,6 +9,7 @@ import {
   DesignReviewState,
   DesignSectionKind,
   ErrorCode,
+  PermissionMode,
   ThemeId,
 } from '@aw/shared';
 import { THEMES } from '@aw/shared/theme';
@@ -36,6 +37,7 @@ function contents(projectRoot: string): DesignSiteContents {
       layoutStyle: DesignLayoutStyle.Doc,
       theme: ThemeId.Codex,
       excludePatterns: ['PRIVATE_PATTERN'],
+      permissionMode: PermissionMode.Ask,
       aiReviewEnabled: false,
       sourceSnapshot: {
         branch: 'main',
@@ -151,6 +153,80 @@ describe('项目设计离线导出', () => {
     expect(style).toContain(`--bg: ${THEMES[ThemeId.Codex].tokens.bg};`);
     expect(style).toContain(`--ink: ${THEMES[ThemeId.Codex].tokens.ink};`);
     expect(style).toContain(`color-scheme: ${THEMES[ThemeId.Codex].colorScheme};`);
+  });
+
+  it('只为已有引用片段建立文件入口，未引用文件与仓库全文不随站点导出', async () => {
+    const source = contents(project);
+    const filename = 'src/evidence.ts';
+    await mkdir(join(project, 'src'), { recursive: true });
+    await writeFile(join(project, filename), 'const PRIVATE_UNQUOTED_LINE = true;\nreturn 42;\n');
+    const selected = source.sections.map((section) => ({
+      ...section,
+      blocks: [
+        ...(section.blocks ?? []),
+        {
+          type: 'code' as const,
+          relPath: filename,
+          lineStart: 2,
+          lineEnd: 2,
+          language: 'typescript',
+          code: 'return 42;',
+        },
+      ],
+    }));
+    const files = [
+      ...source.files,
+      {
+        id: 'evidence-only',
+        designId: source.design.id,
+        sectionId: null,
+        relPath: filename,
+        contentHash: 'b'.repeat(64),
+        responsibility: null,
+        symbols: [],
+        updatedAt: 1,
+      },
+    ];
+    await exportDesignSite({ ...source, sections: selected, files, projectRoot: project, targetDir: site });
+    const exported = await readFile(join(site, 'design-model.json'), 'utf8');
+    expect(JSON.parse(exported).files).toContainEqual({
+      id: 'evidence-only',
+      sectionId: selected[0]?.id,
+      relPath: filename,
+      responsibility: null,
+      symbols: [],
+    });
+    expect(exported).toContain('return 42;');
+    expect(exported).not.toContain('PRIVATE_UNQUOTED_LINE');
+    expect(exported).not.toContain('PRIVATE_SCANNED_PATH');
+  });
+
+  it('交易可用扫描文件 ID 定位已引用路径，离线只导出该交易牵涉的来源', async () => {
+    const source = contents(project);
+    const path = 'src/dispatch.ts';
+    const file = source.files.find(({ sectionId }) => sectionId === null);
+    const diagram = source.diagrams[0];
+    if (!file || !diagram) throw new Error('Expected scan inventory and diagram');
+    const transaction = {
+      type: 'transaction' as const,
+      title: '派发指令',
+      diagramId: diagram.id,
+      evidence: [{ evidenceClass: 'inferred' as const, rationale: '根据分派节点归纳。' }],
+    };
+    await exportDesignSite({
+      ...source,
+      sections: source.sections.map((section) => ({ ...section, blocks: [transaction] })),
+      files: [...source.files, { ...file, id: 'entry', relPath: path }],
+      diagrams: [{ ...diagram, nodes: [{ id: 'send', label: '派发指令', targetKind: 'file', targetId: 'entry' }] }],
+      projectRoot: project,
+      targetDir: site,
+    });
+    const json = await readFile(join(site, 'design-model.json'), 'utf8');
+    const [graph] = JSON.parse(json).diagrams;
+    expect(graph.presentation.sourcePaths).toEqual([path]);
+    expect(graph.presentation.nodes[0].source).toEqual({ fileId: 'entry', path });
+    expect(JSON.parse(json).files.map((item: { relPath: string }) => item.relPath)).not.toContain(path);
+    expect(json).not.toContain('PRIVATE_SCANNED_PATH');
   });
 
   it('显式确认后覆盖同名入口，保留其他文件，并依次处理同目录的导出', async () => {

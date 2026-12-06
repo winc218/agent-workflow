@@ -6,7 +6,8 @@ import {
   BROWSER_TEST_TOOLS,
   type BrowserTestSubmitTool,
   DATABASE_ANALYST_TOOLS,
-  DESIGN_MCP_TOOLS,
+  type DesignAttemptKind,
+  designAttemptTools,
   FUNCTIONAL_TEST_NODE,
   FUNCTIONAL_TEST_WORKFLOW_KEY,
   type FunctionalTestNode,
@@ -99,15 +100,31 @@ const READ_ONLY_WRITER = {
 } as const;
 
 const DESIGNER_PERMISSION = {
-  '*': 'deny',
   ...READ_ONLY_WRITER,
   read: 'allow',
   glob: 'allow',
   grep: 'allow',
   bash: 'ask',
   [EXEC_TOOLS]: 'deny',
-  ...Object.fromEntries(DESIGN_MCP_TOOLS.map((tool) => [`${MCP_TOOL_PREFIX}${tool}`, 'allow' as const])),
 } as const;
+
+// MCP 工具沿用 OpenCode 的用户配置。原生注册表还包含本地插件工具，设计会话只保留
+// 源码分析所需工具与兼容插件注册的 AICoding 开始、完成工具。
+const designNativeTools = new Set([
+  'read',
+  'glob',
+  'grep',
+  'bash',
+  'skill',
+  'aicoding_story_start',
+  'aicoding_story_complete',
+]);
+
+export function designNativeRestrictions(nativeIds: readonly string[]): PermissionRule[] {
+  return nativeIds
+    .filter((id) => !designNativeTools.has(id))
+    .map((permission) => ({ permission, pattern: '*', action: 'deny' }));
+}
 
 /**
  * Agent permissions that never change with settings (12 §2). The native question tool is denied: questions go
@@ -334,8 +351,8 @@ const OFFLINE_WEB_RULES: readonly PermissionRule[] = [{ permission: 'webfetch', 
  * Read-only sessions may also run `checkCommands` (the project check and the node's command checks) and the usual
  * test commands of the same tool without asking: running the checks is how a planner or reviewer learns the state of
  * the code, and asking would interrupt the user on every review (D51, D64). The researcher runs no checks; `web`
- * turns its web tools on (D69), offline only reading pages (D168). `allowedBash` are the patterns the user always allowed in the project (D101); every
- * read-only set takes them, executors under `auto` already run everything but Git.
+ * turns its web tools on (D69), offline only reading pages (D168). Task sessions inherit the project's saved Bash
+ * patterns (D101). Knowledge sessions use their own approval policy.
  */
 export function sessionPermissionRules(
   base: SessionAgent,
@@ -344,6 +361,8 @@ export function sessionPermissionRules(
     checkCommands = [],
     web = false,
     browserTestSubmit,
+    designKind,
+    designDatabaseMetadata,
     functionalTestNode,
     offline = false,
     allowedBash = [],
@@ -351,6 +370,8 @@ export function sessionPermissionRules(
     checkCommands?: readonly string[] | undefined;
     web?: boolean | undefined;
     browserTestSubmit?: BrowserTestSubmitTool | undefined;
+    designKind?: DesignAttemptKind | undefined;
+    designDatabaseMetadata?: boolean | undefined;
     functionalTestNode?: FunctionalTestNode | undefined;
     offline?: boolean | undefined;
     allowedBash?: readonly string[] | undefined;
@@ -404,7 +425,16 @@ export function sessionPermissionRules(
       })),
     ];
   }
-  if (base === SessionAgent.Designer) return readonlyBashRules();
+  if (base === SessionAgent.Designer) {
+    const tools = designKind === undefined ? [] : designAttemptTools(designKind, designDatabaseMetadata);
+    return [
+      ...readonlyBashRules(),
+      ...(tools.includes(McpToolName.DbDescribe)
+        ? [{ permission: 'skill', action: 'allow' as const, pattern: SkillName.DbReadonly }]
+        : []),
+      ...tools.map((tool) => ({ permission: `${MCP_TOOL_PREFIX}${tool}`, action: 'allow' as const, pattern: '*' })),
+    ];
+  }
   if (base === SessionAgent.Delegate)
     return Object.entries(DELEGATE_PERMISSION).map(([permission, action]) => ({ permission, action, pattern: '*' }));
   if (base === SessionAgent.Executor) {
@@ -414,7 +444,7 @@ export function sessionPermissionRules(
   }
   if (base === SessionAgent.Researcher) {
     const webRules = offline ? OFFLINE_WEB_RULES : WEB_RULES;
-    return [...readonlyBashRules([], allowedBash), ...(web ? webRules : [])];
+    return [...readonlyBashRules([]), ...(web ? webRules : [])];
   }
   if (base === SessionAgent.SlidesWriter || base === SessionAgent.CodeReviewer)
     return readonlyBashRules([], allowedBash);

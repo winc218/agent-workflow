@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from 'node:fs';
+import { rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,11 +12,14 @@ import {
   DesignLayoutStyle,
   DesignReviewState,
   DesignSectionKind,
+  DesignStalenessState,
   DesignTemplateKind,
+  PermissionMode,
   ThemeId,
 } from '@aw/shared';
 import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createTestRepo } from '../../../test/helpers/git.ts';
 import { systemClock } from '../../core/clock.ts';
 import { loadConfig } from '../../core/config.ts';
 import { type Database, openDatabase } from '../../core/db/database.ts';
@@ -23,7 +27,10 @@ import { createUnitOfWork } from '../../core/db/unit-of-work.ts';
 import { createEventBus } from '../../core/event-bus.ts';
 import { attemptsTable } from '../attempts/index.ts';
 import { projectsTable } from '../projects/index.ts';
+import { commitDesignUpdateSection, freezeDesignUpdate, materializeDesignUpdateFiles } from './designs.incremental.ts';
 import { createDesignsRepo, type ProjectDesign } from './designs.repo.ts';
+import { scanDesignProject } from './designs.scanner.ts';
+import { readDesignStaleness } from './designs.staleness.ts';
 import { syncBuiltinDesignTemplates } from './designs.templates.ts';
 
 const seeds = loadBuiltinDesignTemplates(loadConfig({ AW_API_TOKEN: 'x'.repeat(32), AW_DATA_DIR: '/tmp' }).promptsDir);
@@ -45,6 +52,7 @@ function design(id: string, projectId: string | null = null): ProjectDesign {
     layoutStyle: DesignLayoutStyle.Doc,
     theme: ThemeId.Default,
     excludePatterns: [],
+    permissionMode: PermissionMode.Ask,
     aiReviewEnabled: false,
     sourceSnapshot: {
       branch: null,
@@ -74,6 +82,93 @@ describe('项目设计的 SQLite 持久化', () => {
   afterEach(() => {
     database.close();
     rmSync(directory, { recursive: true, force: true });
+  });
+
+  it('重叠范围部分提交后分别跟踪增删改，切回原干净 HEAD 时只提示已更新章节', async () => {
+    const { db } = database;
+    const repo = createDesignsRepo(db);
+    const modified = 'src/modified.ts';
+    const removed = 'src/removed.ts';
+    const added = 'src/added.ts';
+    const worktree = await createTestRepo({ files: { [modified]: 'old', [removed]: 'old' } });
+    const scan = await scanDesignProject(worktree.path, [], 1);
+    const head = await worktree.git('rev-parse', 'HEAD');
+    db.insert(projectsTable)
+      .values({
+        id: 'overlap-project',
+        name: 'overlap',
+        slug: 'overlap',
+        repoPath: worktree.path,
+        defaultBranch: 'main',
+        createdAt: 1,
+        updatedAt: 1,
+      })
+      .run();
+    const record = { ...design('overlap', 'overlap-project'), sourceSnapshot: scan.snapshot, outlineConfirmedAt: 1 };
+    repo.insertDesign(record);
+    repo.insertSections(
+      ['first', 'second'].map((id, i) => ({
+        id,
+        designId: record.id,
+        seq: i + 1,
+        selected: true,
+        kind: DesignSectionKind.Overview,
+        title: id,
+        scopePaths: ['src'],
+        summary: '原章',
+        blocks: [{ type: 'markdown', markdown: '原章正文' }],
+        reviewState: DesignReviewState.None,
+        reviewNotes: null,
+        previous: null,
+        updatedAt: 1,
+      })),
+    );
+    repo.insertFiles(
+      scan.files.map((file) => ({
+        ...file,
+        id: file.relPath,
+        designId: record.id,
+        sectionId: null,
+        responsibility: null,
+        symbols: [],
+        updatedAt: 1,
+      })),
+    );
+
+    expect(repo.findLatestKnowledgeDesign('overlap-project', head)?.id).toBe(record.id);
+    await writeFile(join(worktree.path, modified), 'new');
+    await rm(join(worktree.path, removed));
+    await writeFile(join(worktree.path, added), 'new');
+    const frozen = await freezeDesignUpdate(repo, record, worktree.path, 2);
+    expect(frozen.affectedSectionIds).toEqual(['first', 'second']);
+    db.transaction(() => {
+      materializeDesignUpdateFiles(repo, record.id, 'first', frozen);
+      commitDesignUpdateSection(repo, record.id, 'first', frozen);
+    });
+
+    expect(repo.findDesign(record.id)?.sourceSnapshot).toEqual(scan.snapshot);
+    expect(repo.findLatestKnowledgeDesign('overlap-project', head)).toBeUndefined();
+    expect(await readDesignStaleness(repo, record, worktree.path)).toMatchObject({
+      state: DesignStalenessState.Stale,
+      affectedSectionIds: ['second'],
+      changedFilesSample: [
+        { relPath: added, kind: 'added' },
+        { relPath: modified, kind: 'modified' },
+        { relPath: removed, kind: 'removed' },
+      ],
+    });
+
+    await worktree.git('restore', '--', 'src');
+    await rm(join(worktree.path, added));
+    expect(await readDesignStaleness(repo, record, worktree.path)).toMatchObject({
+      state: DesignStalenessState.Stale,
+      affectedSectionIds: ['first'],
+      changedFilesSample: [
+        { relPath: added, kind: 'removed' },
+        { relPath: modified, kind: 'modified' },
+        { relPath: removed, kind: 'added' },
+      ],
+    });
   });
 
   it('从迁移创建所有表并持久化勾选状态、文件和图，按外键保留或移除数据', () => {
@@ -203,37 +298,48 @@ describe('项目设计的 SQLite 持久化', () => {
     expect(persisted.find(({ id }) => id === 'file-4199')).toEqual(files.at(-1));
   });
 
-  it('同步五套内置模板，保留自定义模板和设计创建时保存的快照', () => {
+  it('升级内置架构和交易模板时保留自定义模板和所有旧设计快照', () => {
     const { db } = database;
     const repo = createDesignsRepo(db);
     const unit = createUnitOfWork(db, createEventBus());
-    syncBuiltinDesignTemplates(repo, unit, systemClock, seeds);
-    expect(
-      repo
-        .listTemplates()
-        .map((template) => template.key)
-        .sort(),
-    ).toEqual(Object.values(BuiltinDesignTemplateKey).sort());
-    const original = design('design');
-    repo.insertDesign(original);
+    const legacyTemplates = [
+      [BuiltinDesignTemplateKey.General, '通用代码仓库'],
+      ['java_backend', 'Java / Spring 后端'],
+      ['react_frontend', 'React / Web 前端'],
+      ['fullstack', '全栈应用'],
+      ['ai_agent', 'AI Agent / 工具链'],
+    ] as const;
+    const reports = legacyTemplates.map(([key, name]) => {
+      const original = design(`saved-${key}`);
+      const snapshot = { ...original.templateSnapshot, key, name, focusPrompt: `${name}的原始侧重` };
+      repo.upsertTemplate({
+        ...snapshot,
+        kind: DesignTemplateKind.Builtin,
+        description: name,
+        matchHints: [],
+        updatedAt: 1,
+      });
+      const report = { ...original, templateKey: key, templateSnapshot: snapshot };
+      repo.insertDesign(report);
+      return report;
+    });
     repo.upsertTemplate({
-      ...original.templateSnapshot,
+      ...design('custom-sample').templateSnapshot,
       key: 'custom-test',
       kind: DesignTemplateKind.Custom,
       description: '自定义分析',
       matchHints: [],
       updatedAt: 1,
     });
-    syncBuiltinDesignTemplates(
-      repo,
-      unit,
-      systemClock,
-      seeds.map((seed) =>
-        seed.key === BuiltinDesignTemplateKey.General ? { ...seed, focusPrompt: '更新后的分析重点' } : seed,
-      ),
-    );
-    expect(repo.findTemplate(BuiltinDesignTemplateKey.General)?.focusPrompt).toBe('更新后的分析重点');
-    expect(repo.findTemplate('custom-test')?.kind).toBe(DesignTemplateKind.Custom);
-    expect(repo.findDesign(original.id)?.templateSnapshot).toEqual(original.templateSnapshot);
+    syncBuiltinDesignTemplates(repo, unit, systemClock, seeds);
+    expect(repo.listTemplates().map(({ key, kind }) => ({ key, kind }))).toEqual([
+      { key: BuiltinDesignTemplateKey.DataExplorer, kind: DesignTemplateKind.Builtin },
+      { key: BuiltinDesignTemplateKey.General, kind: DesignTemplateKind.Builtin },
+      { key: BuiltinDesignTemplateKey.TransactionExplorer, kind: DesignTemplateKind.Builtin },
+      { key: 'custom-test', kind: DesignTemplateKind.Custom },
+    ]);
+    expect(repo.findTemplate(BuiltinDesignTemplateKey.General)?.name).toBe('架构探索');
+    expect(repo.findTemplate('custom-test')?.description).toBe('自定义分析');
+    for (const original of reports) expect(repo.findDesign(original.id)).toEqual(original);
   });
 });

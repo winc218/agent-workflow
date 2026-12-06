@@ -327,7 +327,7 @@ payload / response：
 | kind | payload | response |
 | --- | --- | --- |
 | `question` | `{ question, options?: string[], blocking: boolean, defaultAssumption?: string }` | `{ answer: string }` 或 `{ assumed: true, value }`（未问用户、按假设继续时直接以 resolved 写入，作为记录） |
-| `permission` | `{ opencodePermissionId, sessionId, directory, permission, patterns[] }`，任务 Bash 另有 `bashGrant`（可复用证据或 null）和 `projectGrantAvailable` | `{ decision: PermissionDecision, scope?: "task" 或 "project" }` |
+| `permission` | `{ opencodePermissionId, sessionId, directory, permission, patterns[] }`，任务 Bash 另有 `bashGrant`（可复用证据或 null）和 `projectGrantAvailable`；知识问答的 Bash 请求为 `bashGrant: null`、`projectGrantAvailable: false`，仅允许本次处理 | `{ decision: PermissionDecision, scope?: "task" 或 "project" }` |
 | `acceptance` | `{}` | `{ accepted: boolean, feedback?: string }` |
 | `plan` | `{ planId, version }` | `{ confirmed: true }` 或 `{ replanFeedback }` |
 | `failure` | `{ phase, error }` | `{ action: 'retry' | 'cancel' }` |
@@ -515,7 +515,7 @@ payload / response：
 
 ## 4a. 知识问答（v1.1）
 
-见 [18-knowledge.md §3](18-knowledge.md#3-数据模型)，迁移 `0009_knowledge`。
+见 [18-knowledge.md §3](18-knowledge.md#3-数据模型)，迁移 `0009_knowledge` 建表，`0059_knowledge_permission_mode` 增加对话权限档位。
 
 ### knowledge_conversations
 
@@ -525,7 +525,8 @@ payload / response：
 | project_id | TEXT → projects，CASCADE | |
 | title | TEXT | 第一次提问的首行（`KNOWLEDGE_TITLE_MAX_CHARS`） |
 | sources | TEXT(JSON) | `{ code, docs, database, web }`，对话开始后固定（D67） |
-| created_at / updated_at | INTEGER | `updated_at` 随每一轮的创建与结束更新 |
+| permission_mode | TEXT NOT NULL DEFAULT `ask` | 对话独立保存权限档位，升级后现有记录默认为 `ask`。模型选择仍保存在每轮对应的尝试。 |
+| created_at / updated_at | INTEGER | `updated_at` 随每一轮的创建、结束及权限档位修改更新 |
 
 索引：`(project_id)`、`(updated_at)`。
 
@@ -762,11 +763,11 @@ payload / response：
 
 | 表 | 字段与关系 | 索引 |
 | --- | --- | --- |
-| `project_designs` | 主键 `id`。可空的 `project_id` 引用 `projects`（SET NULL）。保存标题、分析深度、模板键与模板快照 JSON、阅读风格、主题、排除规则 JSON、复审开关、源码扫描快照 JSON、大纲确认时间、最近导出路径和时间、创建及更新时间。 | `(project_id, updated_at, id)`、`(updated_at, id)` |
-| `design_sections` | 主键 `id`，`design_id` 引用设计（CASCADE）。顺序 `seq`、是否勾选 `is_selected`（默认 true）、种类、标题、路径范围 JSON、摘要、正文块 JSON（NULL 表示待生成）、复审状态、复审意见 JSON、上一版内容 JSON、更新时间。 | `(design_id, seq)` |
-| `design_files` | 主键 `id`，`design_id` 引用设计（CASCADE），可空的 `section_id` 引用所属章节（SET NULL）。保存项目相对路径、扫描时的内容哈希、可空的职责说明、符号列表 JSON、更新时间。 | `(design_id, rel_path)` 唯一，另有 `(design_id, section_id)` |
+| `project_designs` | 主键 `id`。可空的 `project_id` 引用 `projects`（SET NULL）。保存标题、分析深度、模板键与模板快照 JSON、阅读风格、主题、排除规则 JSON、复审开关、审批模式（`permission_mode`，迁移 `0063_design_permission_mode`，新旧设计均默认 `ask`）、源码扫描快照 JSON、大纲确认时间、最近导出路径和时间、创建及更新时间。 | `(project_id, updated_at, id)`、`(updated_at, id)` |
+| `design_sections` | 主键 `id`，`design_id` 引用设计（CASCADE）。顺序 `seq`、是否勾选 `is_selected`（默认 true）、种类、标题、路径范围 JSON、摘要、正文块 JSON（NULL 表示待生成，submodule 保存子模块、归属文件与带证据的功能解读）、复审状态、复审意见 JSON、可空的章节源码哈希覆盖 `source_hashes` JSON（删除或尚不存在的路径记为 null）、上一版内容及原哈希 JSON、更新时间。 | `(design_id, seq)` |
+| `design_files` | 主键 `id`，`design_id` 引用设计（CASCADE），可空的 `section_id` 引用所属章节（SET NULL）。保存项目相对路径、扫描时或相关章节最近一次提交时的内容哈希（部分更新删除时用空串保留原记录）、可空的职责说明、符号列表 JSON、更新时间。 | `(design_id, rel_path)` 唯一，另有 `(design_id, section_id)` |
 | `design_diagrams` | 主键 `id`，`design_id`、`section_id` 分别引用设计及章节（CASCADE）。保存图种类、标题、节点 JSON、边 JSON、更新时间。 | `(design_id, section_id)` |
-| `design_runs` | 主键 `id`，`design_id` 引用设计（CASCADE），`attempt_id` 引用尝试。保存设计内顺序 `seq`、目标及已提交的章节 ID 列表 JSON、可空的指令、创建时间。类型与状态由尝试推导。 | `(design_id, seq)`、`(attempt_id)` |
+| `design_runs` | 主键 `id`，`design_id` 引用设计（CASCADE），`attempt_id` 引用尝试。保存设计内顺序 `seq`、目标及已提交的章节 ID 列表 JSON、可空的指令、是否增量更新 `is_incremental`（默认 false）、创建时间。类型与状态由尝试推导。 | `(design_id, seq)`、`(attempt_id)` |
 | `design_templates` | 主键 `key`。保存内置或自定义种类、名称、描述、识别线索 JSON、默认章节蓝图 JSON、分析侧重提示词、更新时间。内置模板随启动同步。设计持有创建时的快照，可在模板更新或删除后继续使用。 | 主键 |
 
 删除项目后保留设计，所属项目置空。删除设计时先记下关联尝试 ID，事务内删除设计并级联清除子表，再按 ID 删除尝试和会话记录。工作台尝试沿用 [§3](#3-jsonl-会话流) 的 JSONL 机制，存放于 `runs/designs/<attemptId>.jsonl`。
@@ -784,13 +785,20 @@ payload / response：
 | target | TEXT | `GitReviewTarget` |
 | label | TEXT | 分支名或短 SHA，显示用 |
 | parent | INTEGER NULL | 提交的审查对比的是第几个父提交（从 1 起），重新审查按同一个父提交；其他对象为空 |
-| from_sha | TEXT | 审查的 diff 的起点（工作区改动为 HEAD，提交为所选的父提交，分支与区间为 merge-base） |
+| from_sha | TEXT | 审查的 diff 的起点（工作区改动为 HEAD，提交为所选的父提交，分支与区间为 merge-base，compare 为指定起点提交） |
 | to_sha | TEXT NULL | 终点；空 = 主工作区的未提交改动 |
 | focus | TEXT NULL | 用户填的关注点 |
 | attempt_id | TEXT → attempts | `git_review` 尝试；审查的状态即它的状态，无状态列 |
-| files | TEXT(JSON) | 开始时的改动文件清单 `DiffFile[]`，校验与界面都用它 |
+| files | TEXT(JSON) | 开始时的改动文件清单。工作区审查为可读取的变更文本额外保存 `worktreeHash`（SHA-256），读取证据时核对；有设计时保留该文件未覆盖的旧/新路径。API 的 files 返回普通 `DiffFile[]` |
 | summary | TEXT NULL | `submit_findings` 的结论 |
-| findings | TEXT(JSON) NULL | `GitFindingDTO[]` |
+| findings | TEXT(JSON) NULL | `GitFindingDTO[]`。旧项按原顺序补稳定 ID 和处置状态 `open`；人工处置只更新本次报告 |
+| design_id | TEXT NULL → project_designs，SET NULL | 启动时关联的设计，删除设计后报告可继续读取 |
+| design_snapshot_sha | TEXT NULL | 启动时设计的扫描基线 |
+| design_match | TEXT NULL | `exact` 或 `reference`，没有设计时存 NULL |
+| impacts | TEXT(JSON) NULL | `GitImpactItemDTO[]`，审查完成时提交的业务影响 |
+| impact_truncated | INTEGER(bool) NULL | 初筛的传播或上下文字节预算触顶 |
+| regression_checks | TEXT(JSON) NULL | 模型提交的回归检查清单 |
+| comparison | TEXT(JSON) NULL | 迁移 0061 新增。compare 启动时冻结两端设计 ID、匹配态和章节、交易差异，提交成功后保存核验结果与业务摘要。其他目标与历史审查保持 NULL |
 | created_at / finished_at | INTEGER | `finished_at` 在尝试结束（任何终态）时写入 |
 
 索引：`(project_id, created_at)`、`(attempt_id)`。AI 草拟提交信息不存库（27 §7.3），只留下它的 `commit_message` 尝试。
@@ -924,7 +932,7 @@ items 每项：`id`（后端分配，同一项跨版本保留）、`title`、`ex
 
 ## 对话和任务的审批配置
 
-迁移 0053 为 `assistant_conversations` 和 `tasks` 增加 `permission_mode`，默认 `ask`。每个对象独立保存选择。普通执行尝试的 `attempts.permission_baseline` 保存创建时的规则，同一原生会话继续执行时沿用。既有 `ai.imageModel` 迁入图像处理员的空模型字段，已有角色选择优先。
+迁移 0053 为 `assistant_conversations` 和 `tasks` 增加 `permission_mode`，默认 `ask`。每个对象独立保存选择。迁移 0059 为 `knowledge_conversations` 增加独立的权限档位，默认也是 `ask`，见 §4a。普通执行尝试的 `attempts.permission_baseline` 保存创建时的规则，同一原生会话继续执行时沿用。既有 `ai.imageModel` 迁入图像处理员的空模型字段，已有角色选择优先。
 
 ### 模型思考强度
 
@@ -932,7 +940,7 @@ items 每项：`id`（后端分配，同一项跨版本保留）、`title`、`ex
 
 ### context_summaries（后台上下文摘要）
 
-每个 OpenCode 物理 Session 保留一条可替换的摘要。原始历史由 OpenCode 保存。插件按当前消息数组定位终点，保留仍在执行的轮次；终点缺失时使用普通工具折叠。
+每个 OpenCode 物理 Session 保留一条可替换的摘要。原始历史由 OpenCode 保存。需要腾出输入空间时，插件按当前消息数组定位摘要终点并保留仍在执行的轮次。终点缺失时，只按本次预算折叠可召回的读取结果。
 
 | 列 | 类型 | 含义 |
 | --- | --- | --- |
@@ -943,3 +951,7 @@ items 每项：`id`（后端分配，同一项跨版本保留）、`title`、`ex
 | upto_message_id | TEXT NOT NULL | 已摘要的最后一条闭合消息 |
 | summary_text | TEXT NOT NULL | 无工具 Worker 生成的历史摘要 |
 | updated_at | INTEGER NOT NULL | 最近一次发布的毫秒时间戳 |
+
+## 工作区交接来源
+
+`assistant_sources` 用稳定的来源键为主键，`conversation_id` 外键随助手会话级联删除。`location` 保存经 schema 校验的具体返回位置，`label` 用于显示，`cursor` 标记已带入的数据，`opened_at` 记录最近的交接。研究员由助手发起且尚未主动交接时该时间为 0。

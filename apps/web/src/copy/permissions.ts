@@ -3,6 +3,17 @@ export const PERMISSIONS_COPY = {
   conversation: '对话权限',
   task: '任务权限',
   question: '如何批准操作？',
+  design: {
+    label: '设计权限',
+    hint: '适用于本设计之后的权限请求和章节。已出现的审批卡仍需处理。',
+    [PermissionMode.Ask]: '需要额外权限时，由你逐次确认。',
+    [PermissionMode.Assisted]: '审批员核对扫描范围内的只读命令，拿不准时询问你。',
+  },
+  knowledge: {
+    label: '问答权限',
+    [PermissionMode.Ask]: '超出只读命令白名单的操作由你审批。',
+    [PermissionMode.Assisted]: '审批员核对操作，符合只读规则时放行，拿不准时询问你。',
+  },
   [PermissionMode.Ask]: { name: '始终询问', description: '沿用当前权限规则，需要批准的操作交给你。' },
   [PermissionMode.Assisted]: {
     name: '帮我批准',
@@ -10,6 +21,6 @@ export const PERMISSIONS_COPY = {
   },
   [PermissionMode.Full]: {
     name: '完全访问',
-    description: '执行角色可使用网络、访问工作区外文件和运行本机命令，命令可以直接修改 Git。',
+    description: '自动批准当前范围内所有新的权限请求，包括 Bash、Python 和高风险操作。命令可修改文件和 Git 记录。',
   },
 } as const;

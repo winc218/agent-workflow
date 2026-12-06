@@ -49,11 +49,16 @@ it('通过 HTTP 轻量推荐、复制分析模板并保护设计引用的模板�
   const listed = await t.call(listDesignTemplatesOp, { projectId: project.id });
   expect(listed.status).toBe(200);
   expect(listed.body.suggested).toEqual({
-    recommendedTemplateKey: BuiltinDesignTemplateKey.ReactFrontend,
+    recommendedTemplateKey: BuiltinDesignTemplateKey.General,
     techStack: ['JavaScript', 'React'],
   });
-  const base = listed.body.items.find((item) => item.key === BuiltinDesignTemplateKey.ReactFrontend);
-  if (base === undefined) throw new Error('React template not found');
+  expect(listed.body.items).toMatchObject([
+    { key: BuiltinDesignTemplateKey.DataExplorer, name: '数据模型与 SQL 链路探索', kind: DesignTemplateKind.Builtin },
+    { key: BuiltinDesignTemplateKey.General, name: '架构探索', kind: DesignTemplateKind.Builtin },
+    { key: BuiltinDesignTemplateKey.TransactionExplorer, name: '交易链路探索', kind: DesignTemplateKind.Builtin },
+  ]);
+  const base = listed.body.items.find((item) => item.key === BuiltinDesignTemplateKey.General);
+  if (base === undefined) throw new Error('Built-in architecture template not found');
 
   const created = await t.call(createDesignTemplateOp, {
     baseKey: base.key,
@@ -89,6 +94,33 @@ it('通过 HTTP 轻量推荐、复制分析模板并保护设计引用的模板�
     await t.call(updateDesignTemplateOp, { key: base.key, name: '改内置' }),
     await t.call(deleteDesignTemplateOp, { key: base.key }),
   ]) {
+    expect(result.status).toBe(403);
+    expect(result.body).toMatchObject({ error: { code: ErrorCode.DesignTemplateReadonly } });
+  }
+});
+
+it('内置数据模型与 SQL 模板保留四章，多个源码目录不会展开额外章节', async () => {
+  const { project } = await addProject(t, {
+    files: {
+      'db/migrations/001.sql': 'CREATE TABLE orders (id BIGINT PRIMARY KEY);',
+      'src/api/orders.ts': 'export const endpoint = "/orders";',
+      'src/mappers/orders.ts': 'export const table = "orders";',
+    },
+  });
+  const key = BuiltinDesignTemplateKey.DataExplorer;
+  const design = await t.call(createDesignOp, { projectId: project.id, templateKey: key });
+  expect(design.status).toBe(201);
+  expect(design.body.templateSnapshot).toMatchObject({ key, name: '数据模型与 SQL 链路探索' });
+  expect(design.body.sections.map(({ title, selected }) => ({ title, selected }))).toEqual([
+    { title: '数据架构总览', selected: true },
+    { title: '核心实体与表结构', selected: true },
+    { title: 'SQL 读写与映射热点', selected: true },
+    { title: '事务边界与迁移风险', selected: true },
+  ]);
+  expect(t.fake.sessions).toHaveLength(0);
+  const update = await t.call(updateDesignTemplateOp, { key, name: '改内置' });
+  const remove = await t.call(deleteDesignTemplateOp, { key });
+  for (const result of [update, remove]) {
     expect(result.status).toBe(403);
     expect(result.body).toMatchObject({ error: { code: ErrorCode.DesignTemplateReadonly } });
   }
@@ -170,22 +202,27 @@ it('生成过程中从 HTTP 切换阅读设置，原有尝试继续写入章节'
     diagrams: [],
   });
   const waiting = inboxOpens(t, InboxKind.Permission);
-  const finished = waitForEvent(
-    t.app.events,
-    ServerEventType.AttemptUpdated,
-    ({ attempt }) => attempt.kind === AttemptKind.DesignGenerate && attempt.status === AttemptStatus.Succeeded,
-  );
+  const designer = { agent: OPENCODE_AGENT_NAME.designer };
+  t.fake.enqueue(script().callTool(McpToolName.SubmitDesignSection, submit(overview.id, '总览已提交')), designer);
   t.fake.enqueue(
     script()
-      .callTool(McpToolName.SubmitDesignSection, submit(overview.id, '总览已提交'))
       .requestPermission('bash', ['rg -n value src/index.ts'])
       .callTool(McpToolName.SubmitDesignSection, submit(module.id, '模块已提交')),
-    { agent: OPENCODE_AGENT_NAME.designer },
+    designer,
   );
   expect((await t.call(generateDesignOp, { id })).status).toBe(200);
   const { item } = await waiting;
   const before = (await t.call(getDesignOp, { id })).body;
   expect(before).toMatchObject({ status: DesignStatus.Generating, doneSections: 1 });
+  const finishingAttempt = before.runs.at(-1)?.attempt.id;
+  const finished = waitForEvent(
+    t.app.events,
+    ServerEventType.AttemptUpdated,
+    ({ attempt }) =>
+      attempt.id === finishingAttempt &&
+      attempt.kind === AttemptKind.DesignGenerate &&
+      attempt.status === AttemptStatus.Succeeded,
+  );
 
   const updated = await t.call(updateDesignOp, { id, theme: ThemeId.Dracula, layoutStyle: DesignLayoutStyle.Arch });
   expect(updated.status).toBe(200);
@@ -220,5 +257,5 @@ it('生成过程中从 HTTP 切换阅读设置，原有尝试继续写入章节'
     sections: [{ summary: '总览已提交' }, { summary: '模块已提交' }],
   });
   expect(completed.runs.map(({ attempt }) => attempt.id)).toEqual(before.runs.map(({ attempt }) => attempt.id));
-  expect(t.fake.prompts).toHaveLength(1);
+  expect(t.fake.prompts).toHaveLength(2);
 });

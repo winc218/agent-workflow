@@ -5,19 +5,31 @@ import {
   GIT_REVIEW_FINDING_TITLE_MAX_CHARS,
   GIT_REVIEW_FINDINGS_MAX,
   GIT_REVIEW_FOCUS_MAX_CHARS,
+  GIT_REVIEW_IMPACTS_MAX,
+  GIT_REVIEW_REGRESSION_CHECKS_MAX,
   GIT_REVIEW_SUMMARY_MAX_CHARS,
 } from '../../constants/limits.ts';
+import { designEvidenceClassSchema, designKnowledgeMatchSchema } from '../../enums/design.ts';
 import {
   diffSideSchema,
   findingCategorySchema,
   findingSeveritySchema,
+  GitReviewTarget,
+  gitComparisonStatusSchema,
+  gitFindingStatusSchema,
+  gitImpactClassificationSchema,
+  gitImpactTargetKindSchema,
   gitMergeStrategySchema,
   gitOperationSchema,
+  gitReviewEvidenceStateSchema,
   gitReviewTargetSchema,
 } from '../../enums/git.ts';
 import { attemptStatusSchema, taskStatusSchema } from '../../enums/task.ts';
 import { errorInfoSchema } from '../../errors/codes.ts';
+import { designRelativePathSchema, designTitleSchema } from '../design/block.ts';
 import { diffFileSchema } from '../mcp/get-task-diff.ts';
+
+export const fullGitCommitShaSchema = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
 
 /** The task a branch or worktree belongs to (Git console, 11 §8). */
 export const gitTaskRefSchema = z.object({ id: z.string(), key: z.string(), status: taskStatusSchema });
@@ -190,7 +202,7 @@ export const gitPushPreviewSchema = z.object({
 export type GitPushPreviewDTO = z.infer<typeof gitPushPreviewSchema>;
 
 /** A finding of an AI review (27 §4.4). */
-export const gitFindingSchema = z.object({
+export const codeFindingSchema = z.object({
   severity: findingSeveritySchema,
   category: findingCategorySchema,
   path: z.string().min(1),
@@ -201,7 +213,73 @@ export const gitFindingSchema = z.object({
   description: z.string().min(1).max(GIT_REVIEW_FINDING_TEXT_MAX_CHARS),
   suggestion: z.string().min(1).max(GIT_REVIEW_FINDING_TEXT_MAX_CHARS).optional(),
 });
+
+export const gitFindingInputSchema = codeFindingSchema.extend({
+  affectedImpactIds: z.array(z.string().min(1)).max(GIT_REVIEW_IMPACTS_MAX).optional(),
+});
+export type GitFindingInput = z.infer<typeof gitFindingInputSchema>;
+
+export const gitFindingSchema = gitFindingInputSchema.extend({
+  id: z.string().min(1),
+  status: gitFindingStatusSchema,
+});
 export type GitFindingDTO = z.infer<typeof gitFindingSchema>;
+
+const gitReviewCheckSchema = z.string().trim().min(1).max(GIT_REVIEW_FINDING_TEXT_MAX_CHARS);
+
+export const gitImpactItemSchema = z.strictObject({
+  id: z.string().min(1),
+  targetKind: gitImpactTargetKindSchema,
+  targetId: z.string().min(1).optional(),
+  relPath: z.string().min(1).optional(),
+  title: z.string().trim().min(1).max(GIT_REVIEW_FINDING_TITLE_MAX_CHARS),
+  classification: gitImpactClassificationSchema,
+  evidenceClass: designEvidenceClassSchema,
+  reason: gitReviewCheckSchema,
+  evidencePath: z.string().min(1).optional(),
+  lineStart: z.number().int().min(1).optional(),
+  lineEnd: z.number().int().min(1).optional(),
+  side: diffSideSchema.optional(),
+  sourcePaths: z.array(z.string().min(1)).max(GIT_REVIEW_IMPACTS_MAX).optional(),
+  viaImpactIds: z.array(z.string().min(1)).max(GIT_REVIEW_IMPACTS_MAX).optional(),
+  suggestedChecks: z.array(gitReviewCheckSchema).max(GIT_REVIEW_REGRESSION_CHECKS_MAX),
+});
+export type GitImpactItemDTO = z.infer<typeof gitImpactItemSchema>;
+
+export const gitReviewImpactsSchema = z.array(gitImpactItemSchema).max(GIT_REVIEW_IMPACTS_MAX);
+export const gitReviewRegressionChecksSchema = z.array(gitReviewCheckSchema).max(GIT_REVIEW_REGRESSION_CHECKS_MAX);
+
+export const gitComparisonItemSchema = z.strictObject({
+  status: gitComparisonStatusSchema.describe(
+    'Name the sides with fromPath and toPath for source changes. added: new only; removed: old only; modified/unchanged: both; uncertain: at least one.',
+  ),
+  title: designTitleSchema,
+  fromId: z
+    .string()
+    .min(1)
+    .optional()
+    .describe('Copy only from the exact comparison row. Omit for source-only evidence, including reference designs.'),
+  toId: z
+    .string()
+    .min(1)
+    .optional()
+    .describe('Copy only from the exact comparison row. Impact candidate targetId belongs to impacts.'),
+  fromPath: designRelativePathSchema.optional(),
+  toPath: designRelativePathSchema.optional(),
+  detail: gitReviewCheckSchema.optional(),
+});
+export type GitComparisonItemDTO = z.infer<typeof gitComparisonItemSchema>;
+
+export const gitComparisonSchema = z.strictObject({
+  fromDesignId: z.string().min(1).optional(),
+  toDesignId: z.string().min(1).optional(),
+  fromMatch: designKnowledgeMatchSchema,
+  toMatch: designKnowledgeMatchSchema,
+  sections: z.array(gitComparisonItemSchema),
+  transactions: z.array(gitComparisonItemSchema),
+  summary: z.string().trim().min(1).max(GIT_REVIEW_SUMMARY_MAX_CHARS),
+});
+export type GitComparisonDTO = z.infer<typeof gitComparisonSchema>;
 
 /** What `gitReviews.start` reviews (27 §4.2). */
 export const gitReviewTargetInputSchema = z.discriminatedUnion('kind', [
@@ -209,6 +287,7 @@ export const gitReviewTargetInputSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('commit'), sha: z.string().min(1), parent: z.number().int().min(1).optional() }),
   z.object({ kind: z.literal('branch'), branch: z.string().min(1) }),
   z.object({ kind: z.literal('range'), from: z.string().min(1), to: z.string().min(1) }),
+  z.strictObject({ kind: z.literal(GitReviewTarget.Compare), from: z.string().min(1), to: z.string().min(1) }),
 ]);
 export type GitReviewTargetInput = z.infer<typeof gitReviewTargetInputSchema>;
 
@@ -234,15 +313,39 @@ export const gitReviewSchema = z.object({
   error: errorInfoSchema.nullable(),
   summary: z.string().nullable(),
   findings: z.array(gitFindingSchema),
+  designId: z.string().nullable(),
+  designSnapshotSha: z.string().nullable(),
+  designMatch: designKnowledgeMatchSchema,
+  impactTruncated: z.boolean(),
+  worktreeChanged: z.boolean().optional(),
+  uncoveredPaths: z.array(z.string()),
+  impacts: gitReviewImpactsSchema,
+  regressionChecks: gitReviewRegressionChecksSchema,
+  comparison: gitComparisonSchema.optional(),
   createdAt: z.number(),
   finishedAt: z.number().nullable(),
 });
 export type GitReviewDTO = z.infer<typeof gitReviewSchema>;
 
+export function reviewRegressionChecks(review: Pick<GitReviewDTO, 'regressionChecks' | 'impacts'>): string[] {
+  return [...new Set([...review.regressionChecks, ...review.impacts.flatMap((impact) => impact.suggestedChecks)])];
+}
+
+export const gitReviewEvidenceSchema = z.object({
+  path: z.string(),
+  state: gitReviewEvidenceStateSchema,
+  patch: fileDiffSchema.nullable(),
+  content: z.string().nullable(),
+});
+export type GitReviewEvidenceDTO = z.infer<typeof gitReviewEvidenceSchema>;
+
 /** `submit_findings` (27 §4.4). */
 export const submitFindingsInputSchema = z.object({
   summary: z.string().min(1).max(GIT_REVIEW_SUMMARY_MAX_CHARS).describe('The conclusion, Markdown'),
-  findings: z.array(gitFindingSchema).max(GIT_REVIEW_FINDINGS_MAX),
+  findings: z.array(gitFindingInputSchema).max(GIT_REVIEW_FINDINGS_MAX),
+  impacts: gitReviewImpactsSchema.optional(),
+  regression_checks: gitReviewRegressionChecksSchema.optional(),
+  comparison: gitComparisonSchema.optional(),
 });
 export type SubmitFindingsInput = z.infer<typeof submitFindingsInputSchema>;
 

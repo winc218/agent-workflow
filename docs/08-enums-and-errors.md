@@ -90,7 +90,8 @@ export const taskStatusSchema = z.enum(TASK_STATUSES);
 | `ReviewCommentKind` | `thread`（未解决的审查讨论，通常在某个文件的某一行）· `general`（对话中的评论或审查总结）（21 §2.2） |
 | `GitOperation` | `merge` · `rebase` · `cherry_pick` · `revert`：主工作区里用户没做完的操作（27 §5） |
 | `GitMergeStrategy` | `merge`（合并提交）· `squash`（压缩为一个提交）：Git 工作台的合并方式（27 §3.5） |
-| `GitReviewTarget` | `worktree` · `commit` · `branch` · `range`：AI 审查的对象（27 §4.2） |
+| `GitReviewTarget` | `worktree` · `commit` · `branch` · `range` · `compare`。range 从共同祖先审查，compare 直连指定提交（45 §5） |
+| `GitComparisonStatus` | `added`（＋ 新增）、`removed`（－ 删除）、`modified`（～ 修改）、`unchanged`（＝ 未变）、`uncertain`（？ 待确认），适用于对比报告的章节与交易条目 |
 | `FindingSeverity` | `blocker` · `major` · `minor` |
 | `FindingCategory` | `correctness` · `security` · `performance` · `maintainability` · `tests` |
 | `DiffSide` | `new` · `old`：审查问题的行号属于改动后还是改动前的版本 |
@@ -196,7 +197,7 @@ export const taskStatusSchema = z.enum(TASK_STATUSES);
 | `DeckStatus` | `outlining` · `outline_ready` · `failed` · `generating` · `incomplete` · `ready` | PPT 的显示状态，由页面与最近一次 AI 工作的尝试状态推导（`deckStatusOf`，`shared/deck/status.ts`，23 §4.3），不存储 |
 | `DeckRunKind` | `outline` · `slides` | 一次 AI 工作做什么，由其尝试的 kind 推导（`deckRunKindOf`） |
 | `DeckExportFormat` | `pptx` · `pdf` | PPT 导出的文件（23 §6）；`pdf` 只在桌面应用；助手 `export_deck` 的 `format` |
-| `DeckMaterialKind` | `text` · `file` · `task` · `artifact` · `knowledge` · `web` | 创建时快照的资料（23 §2.3）；`web` 为按网站规则只读读取一次的网页（29 §2.8） |
+| `DeckMaterialKind` | `text` · `file` · `task` · `artifact` · `knowledge` · `web` · `design` · `git_review` | 创建时快照的资料（23 §2.3）；`web` 为按网站规则只读读取一次的网页（29 §2.8） |
 | `SlideLayout` | `cover` · `section` · `bullets` · `two_column` · `cards` · `steps` · `stats` · `table` · `code` · `quote` | 内置版式（23 §5.1，D93）；每种版式的字段与字数上限为 `slideContentSchema`（`shared/contracts/deck/slide.ts`） |
 
 `ServerEventType` 另有 `deck.updated` 与 `design.updated`（11 §11）。
@@ -394,7 +395,7 @@ export const taskStatusSchema = z.enum(TASK_STATUSES);
 | `ai.askOnUncertainty` | `false` | 简单 |
 | `ai.defaultModel` | `null`（使用 opencode 默认模型） | 专业 |
 | `ai.bashPolicy` | `auto`（助手不能修改，D65） | 专业 |
-| `ai.sessionStartCommand` / `ai.sessionEndCommand` | `null`（开发会话的开始和结束斜杠命令，留空跳过；助手不能修改） | 专业 |
+| `ai.sessionStartCommand` / `ai.sessionEndCommand` | `null`（开发步骤与项目设计会话的开始和结束斜杠命令，留空跳过；助手不能修改） | 专业 |
 | `scheduler.maxConcurrentAttempts` | `4`（所有使用模型的会话共享的上限，D186：任务、助手、知识问答、PPT、Git 审查、提交信息、需求拆解、成员分析一起算；用满时交互的请求排队，任务最多用上限减一；设置页文案「同时使用模型的会话数」） | 专业（38 C5） |
 | `scheduler.maxConcurrentNodesPerTask` | `2` | 专业 |
 | `node.maxAttempts` | `3` | 专业 |
@@ -702,11 +703,22 @@ class AppError extends Error {
 
 功能测试执行使用 `FunctionalTestStatus`。执行期间为 `running`，完成后由证据推导 `passed`、`failed` 或 `blocked`。尚未执行的用例在报告中标作 `not_run`。功能测试不改变任务状态机。
 
-权限模式 `PermissionMode` 包括 `ask`（始终询问，默认）、`assisted`（帮我批准）和 `full`（完全访问）。在 ask 和 assisted 下，已明确记住的 Bash 调用可在授权范围内复用；工作目录、完整命令、脚本入口或参数变化时重新判定。审批员只能批准本次。
+权限模式 `PermissionMode` 包括 `ask`（始终询问，默认）、`assisted`（帮我批准）和 `full`（完全访问）。助手对话、任务、知识问答和项目设计各自保存档位。`full` 直接批准所有新的工具权限请求和当前助手可调用的应用操作，包含高风险操作；任务的规划、执行和评审使用同一判定。其他档位按角色和资料范围审批，助手、任务和项目可按范围复用已记住的 Bash 授权，知识问答和设计只答复本次请求。切档适用于后续请求。升级时，旧版知识问答和项目设计中仅授权只读命令的 `full` 回到 `ask`，用户可重新选择新版「完全访问」。已有任务和助手对话沿用保存的档位。详见 [15](15-assistant.md#会话权限与审批员)、[18](18-knowledge.md#研究员权限范围) 和 [44 §7](44-project-design.md)。
 
 ### 模型思考强度
 
 专业设置 `ai.defaultEffort` 默认为 null，使用模型默认。显式选择保存声明该档位的 `provider/model` 和 OpenCode 的原始 `variant` 字符串。切换默认模型时同步清空旧选择；不属于当前模型的档位在写入前返回 VALIDATION_FAILED。
+
+## Git 审查的业务影响与人工处置（45）
+
+| 枚举 | 值与含义 |
+| --- | --- |
+| `GitFindingStatus` | `open` 待处理、`accepted` 已确认、`dismissed` 已忽略、`resolved` 已解决 |
+| `GitImpactClassification` | `direct` 直接、`indirect` 间接、`possible` 潜在待核实 |
+| `GitImpactTargetKind` | `section` 章节或模块、`submodule` 子模块、`transaction` 交易、`file` 文件、`symbol` 符号 |
+| `GitReviewEvidenceState` | `available` 有对应版本源码、`changed` 工作区内容已变化、`unavailable` 证据无法读取或核对 |
+
+证据沿用 `DesignEvidenceClass`，设计版本匹配沿用 `DesignKnowledgeMatch`。设计快查一次接受最多 50 条项目相对路径。程序初筛上限为 3 层（`DESIGN_IMPACT_MAX_DEPTH`）、60 个节点（`DESIGN_IMPACT_MAX_ITEMS`），注入上下文上限为 16 KiB（`DESIGN_IMPACT_PROMPT_MAX_BYTES`）。需求拆解、内置详细设计流程与知识问答首轮的项目设计目录按 UTF-8 限制为 16 KiB（`PROJECT_DESIGN_CONTEXT_MAX_BYTES`，含基线、覆盖与截断标记）。一次提交最多包含 60 项业务影响（`GIT_REVIEW_IMPACTS_MAX`）与 30 条回归建议（`GIT_REVIEW_REGRESSION_CHECKS_MAX`）。
 
 ## 项目设计（44）
 
@@ -716,14 +728,22 @@ class AppError extends Error {
 `none / passed / needs_attention`。显示状态由选中章节的完成数、大纲确认时间和最近一次尝试推导，
 取值为 `outlining / outline_ready / generating / reviewing / incomplete / ready / failed`。
 
-`designer` 对应 `aw-designer`。四种尝试为 `design_outline`、`design_generate`、`design_revise`、
+`DesignStalenessState` 表示设计与当前工作区的比较结果。文件内容与扫描基线一致时为 `fresh`，有新增、删除或内容变化时为 `stale`，项目解绑或目录不可用时为 `unknown`。变更样例的 `DesignFileChangeKind` 取 `added`（新增）、`removed`（删除）或 `modified`（内容变化）。
+
+部分更新或恢复上一版可能使章节采用不同的源码基线。这时过期检测会逐章比对哈希，版本匹配只可作为参考。
+
+`DesignKnowledgeMatch` 表示设计与指定 Git 提交的匹配度。快照在干净工作区生成且提交 SHA 等于目标 SHA 时为 `exact`，有可用章节但无法精确匹配时为 `reference`，项目没有可用章节时为 `missing`。知识覆盖率按已完成的选中章节数与选中章节总数计算。[设计知识投影与过期检测](45-design-git-integration.md#2-轻量项目知识读视图与过期检测)
+
+`designer` 对应 `aw-designer`。`design_generate` 每章独占一个全新的会话，独立复审另开会话。四种尝试为 `design_outline`、`design_generate`、`design_revise`、
 `design_review`。实体类型为 `design`，设计更新事件为 `design.updated`。
+
+只读内置模板键为 `general`、`transaction-explorer` 和 `data-explorer`。`data-explorer` 的章节生成与修订可以使用已关联数据库的连接列表和表结构工具。越权调用 `db_query` 返回 `MCP_TOOL_NOT_ALLOWED`，指定未关联连接返回 `DB_CONNECTION_NOT_FOUND`。
 
 | 错误码 | HTTP | 含义 |
 | --- | --- | --- |
 | DESIGN_NOT_FOUND | 404 | 设计或指定模板不存在 |
 | DESIGN_SECTION_NOT_FOUND | 404 | 指定设计没有该章 |
-| DESIGN_BUSY | 409 | 设计仍有活动尝试 |
+| DESIGN_BUSY | 409 | 设计正在冻结增量更新的源码、执行尝试或交接下一章 |
 | DESIGN_EXPORT_DIR_NOT_EMPTY | 409 | 导出目录包含其他文件，需用户确认 |
 | DESIGN_TEMPLATE_READONLY | 403 | 内置模板只读 |
 

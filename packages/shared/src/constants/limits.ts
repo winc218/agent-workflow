@@ -183,6 +183,8 @@ export const GIT_PUSH_COMMITS_SHOWN = 20;
 export const GIT_REVIEW_FOCUS_MAX_CHARS = 200;
 /** `submit_findings` (27 §4.4). */
 export const GIT_REVIEW_FINDINGS_MAX = 50;
+export const GIT_REVIEW_IMPACTS_MAX = 60;
+export const GIT_REVIEW_REGRESSION_CHECKS_MAX = 30;
 export const GIT_REVIEW_SUMMARY_MAX_CHARS = 2000;
 export const GIT_REVIEW_FINDING_TITLE_MAX_CHARS = 120;
 export const GIT_REVIEW_FINDING_TEXT_MAX_CHARS = 2000;
@@ -273,7 +275,15 @@ export const RECALL_PAGE_MAX_CHARS = 4096;
 /** 项目设计的扫描、提交与图表上限（44 §9）。 */
 export const DESIGN_TITLE_MAX_CHARS = 160;
 export const DESIGN_MAX_SECTIONS = 64;
+/** 每个复审会话最多读取的完整章节数。 */
+export const DESIGN_REVIEW_BATCH_SIZE = 4;
 export const DESIGN_INSTRUCTION_MAX_CHARS = 8000;
+export const DESIGN_MAX_SOURCE_ISSUES = 8;
 export const DESIGN_SCAN_MAX_FILE_BYTES = 512 * 1024;
 export const DESIGN_DIAGRAM_MAX_NODES = 100;
 export const DESIGN_DIAGRAM_MAX_EDGES = 250;
+export const DESIGN_IMPACT_LOOKUP_MAX_PATHS = 50;
+export const DESIGN_IMPACT_MAX_DEPTH = 3;
+export const DESIGN_IMPACT_MAX_ITEMS = GIT_REVIEW_IMPACTS_MAX;
+export const DESIGN_IMPACT_PROMPT_MAX_BYTES = 16 * 1024;
+export const PROJECT_DESIGN_CONTEXT_MAX_BYTES = 16 * 1024;

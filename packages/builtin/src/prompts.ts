@@ -29,6 +29,7 @@ export const PromptName = {
   AssistantCancelled: 'assistant-cancelled',
   AssistantTaskUpdated: 'assistant-task-updated',
   /** The outcome of a knowledge question the assistant asked, sent to its session (18 §4a). */
+  AssistantSourceHandoff: 'assistant-source-handoff',
   AssistantKnowledgeAnswered: 'assistant-knowledge-answered',
   AssistantKnowledgeFailed: 'assistant-knowledge-failed',
   /** A member analysis the assistant started has ended (33 §6). */
@@ -41,6 +42,7 @@ export const PromptName = {
   /** The PPT writer's agent prompt, the first message's context and the message of each kind of work (23 §7). */
   ProtocolSlides: 'protocol-slides',
   ProtocolDesign: 'protocol-design',
+  DesignContinue: 'design-continue',
   DesignOutline: 'design-outline',
   DesignSection: 'design-section',
   DesignRevise: 'design-revise',
@@ -106,6 +108,7 @@ export function loadPrompts(dir: string): Prompts {
     [PromptName.AssistantConfirmed]: read(PromptName.AssistantConfirmed),
     [PromptName.AssistantCancelled]: read(PromptName.AssistantCancelled),
     [PromptName.AssistantTaskUpdated]: read(PromptName.AssistantTaskUpdated),
+    [PromptName.AssistantSourceHandoff]: read(PromptName.AssistantSourceHandoff),
     [PromptName.AssistantKnowledgeAnswered]: read(PromptName.AssistantKnowledgeAnswered),
     [PromptName.AssistantKnowledgeFailed]: read(PromptName.AssistantKnowledgeFailed),
     [PromptName.AssistantTeamAnalysis]: read(PromptName.AssistantTeamAnalysis),
@@ -115,6 +118,7 @@ export function loadPrompts(dir: string): Prompts {
     [PromptName.ResearchFollowUp]: read(PromptName.ResearchFollowUp),
     [PromptName.ProtocolSlides]: read(PromptName.ProtocolSlides),
     [PromptName.ProtocolDesign]: read(PromptName.ProtocolDesign),
+    [PromptName.DesignContinue]: read(PromptName.DesignContinue),
     [PromptName.DesignOutline]: read(PromptName.DesignOutline),
     [PromptName.DesignSection]: read(PromptName.DesignSection),
     [PromptName.DesignRevise]: read(PromptName.DesignRevise),

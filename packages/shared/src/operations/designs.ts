@@ -2,15 +2,19 @@ import { z } from 'zod';
 import {
   createDesignRequestSchema,
   createDesignTemplateRequestSchema,
+  designImpactLookupSchema,
   designSchema,
   designSectionRefSchema,
+  designStalenessSchema,
   designTemplateRefSchema,
   exportDesignRequestSchema,
   generateDesignRequestSchema,
+  incrementalUpdateDesignRequestSchema,
   listDesignsQuerySchema,
   listDesignsResponseSchema,
   listDesignTemplatesQuerySchema,
   listDesignTemplatesResponseSchema,
+  lookupDesignImpactRequestSchema,
   reviewDesignRequestSchema,
   reviseDesignOutlineRequestSchema,
   reviseDesignSectionRequestSchema,
@@ -18,6 +22,7 @@ import {
   updateDesignRequestSchema,
   updateDesignTemplateRequestSchema,
 } from '../contracts/api/designs.ts';
+import { fullGitCommitShaSchema } from '../contracts/api/git.ts';
 import { designTemplateSchema } from '../contracts/design/template.ts';
 import { EntityKind, InputRef } from '../enums/entity.ts';
 import { OperationRisk } from '../enums/system.ts';
@@ -52,12 +57,55 @@ export const getDesignOp = defineOperationContract({
   refs: designRef,
 });
 
+export const getDesignStalenessOp = defineOperationContract({
+  ...common,
+  id: 'designs.staleness',
+  title: 'op.designs.staleness',
+  description:
+    'Check whether project files have changed since this design was scanned, optionally comparing a specific commit',
+  input: byId.extend({ commitSha: fullGitCommitShaSchema.optional() }),
+  output: designStalenessSchema,
+  risk: OperationRisk.Read,
+  http: { method: 'GET', path: '/designs/:id/staleness' },
+  refs: designRef,
+});
+
+export const lookupDesignImpactOp = defineOperationContract({
+  ...common,
+  id: 'designs.lookupImpact',
+  title: 'op.designs.lookupImpact',
+  description:
+    'Look up static impact candidates for up to 50 project-relative file paths against a saved design snapshot',
+  input: lookupDesignImpactRequestSchema,
+  output: designImpactLookupSchema,
+  risk: OperationRisk.Read,
+  http: { method: 'POST', path: '/designs/:id/lookup-impact' },
+  refs: designRef,
+});
+
+export const getDesignSourceOp = defineOperationContract({
+  ...common,
+  expose: { palette: false, assistant: false },
+  id: 'designs.source',
+  title: 'op.designs.source',
+  description: 'Read the local source file if it still matches the scanned revision',
+  input: byId.extend({ fileId: z.string().min(1) }),
+  output: z.union([
+    z.object({ status: z.literal('available'), content: z.string() }),
+    z.object({ status: z.enum(['changed', 'unavailable']) }),
+  ]),
+  risk: OperationRisk.Read,
+  http: { method: 'GET', path: '/designs/:id/files/:fileId/source' },
+  refs: designRef,
+});
+
 export const createDesignOp = defineOperationContract({
   ...common,
   id: 'designs.create',
   title: 'op.designs.create',
   description: 'Scan the project and create a draft design outline without calling any AI model',
   input: createDesignRequestSchema,
+  assistantOmit: ['permissionMode'],
   output: designSchema,
   risk: OperationRisk.Write,
   http: { method: 'POST', path: '/designs', status: 201 },
@@ -71,6 +119,7 @@ export const updateDesignOp = defineOperationContract({
   title: 'op.designs.update',
   description: 'Rename a design or change its presentation and review settings',
   input: updateDesignRequestSchema,
+  assistantOmit: ['permissionMode'],
   output: designSchema,
   risk: OperationRisk.Write,
   http: { method: 'PATCH', path: '/designs/:id' },
@@ -155,6 +204,18 @@ export const generateDesignOp = defineOperationContract({
   output: designSchema,
   risk: OperationRisk.Write,
   http: { method: 'POST', path: '/designs/:id/generate' },
+  refs: designRef,
+});
+
+export const incrementalUpdateDesignOp = defineOperationContract({
+  ...common,
+  id: 'designs.incrementalUpdate',
+  title: 'op.designs.incrementalUpdate',
+  description: 'Update the selected affected design sections against the source snapshot captured at start',
+  input: incrementalUpdateDesignRequestSchema,
+  output: designSchema,
+  risk: OperationRisk.Write,
+  http: { method: 'POST', path: '/designs/:id/incremental-update' },
   refs: designRef,
 });
 

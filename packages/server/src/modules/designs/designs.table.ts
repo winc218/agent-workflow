@@ -1,3 +1,4 @@
+import { PermissionMode } from '@aw/shared';
 import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 import { attemptsTable } from '../attempts/attempts.table.ts';
 import { projectsTable } from '../projects/projects.table.ts';
@@ -14,6 +15,7 @@ export const projectDesignsTable = sqliteTable(
     layoutStyle: text('layout_style').notNull(),
     theme: text('theme').notNull(),
     excludePatterns: text('exclude_patterns').notNull(),
+    permissionMode: text('permission_mode').$type<PermissionMode>().notNull().default(PermissionMode.Ask),
     aiReviewEnabled: integer('ai_review_enabled', { mode: 'boolean' }).notNull(),
     sourceSnapshot: text('source_snapshot').notNull(),
     outlineConfirmedAt: integer('outline_confirmed_at'),
@@ -45,6 +47,7 @@ export const designSectionsTable = sqliteTable(
     reviewState: text('review_state').notNull(),
     reviewNotes: text('review_notes'),
     previous: text('previous'),
+    sourceHashes: text('source_hashes'),
     updatedAt: integer('updated_at').notNull(),
   },
   (t) => [index('design_sections_design_seq_idx').on(t.designId, t.seq)],
@@ -103,6 +106,7 @@ export const designRunsTable = sqliteTable(
     targetSectionIds: text('target_section_ids').notNull(),
     doneSectionIds: text('done_section_ids').notNull(),
     instruction: text('instruction'),
+    isIncremental: integer('is_incremental', { mode: 'boolean' }).notNull().default(false),
     createdAt: integer('created_at').notNull(),
   },
   (t) => [index('design_runs_design_seq_idx').on(t.designId, t.seq), index('design_runs_attempt_idx').on(t.attemptId)],

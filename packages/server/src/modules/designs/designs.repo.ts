@@ -1,6 +1,7 @@
-import type { DesignTemplate } from '@aw/shared';
-import { and, asc, desc, eq, inArray, lt, or, type SQL, sql } from 'drizzle-orm';
+import type { DesignSourceHashes, DesignSourceSnapshot, DesignTemplate } from '@aw/shared';
+import { and, asc, desc, eq, exists, inArray, isNotNull, lt, notExists, or, type SQL, sql } from 'drizzle-orm';
 import type { DbExecutor } from '../../core/db/database.ts';
+import type { ReadonlyPermissionPolicy } from '../permissions/index.ts';
 import {
   type DesignDiagramRecord,
   type DesignFile,
@@ -34,14 +35,71 @@ export type { DesignDiagramRecord, DesignFile, DesignRun, DesignSection, Project
 /** 按批分开参数，避免大型仓库一次写入超过 SQLite 参数上限。事务由 service 持有。 */
 const FILES_PER_BATCH = 1000;
 
+function knowledgeDesigns(db: DbExecutor, projectId: string, targetSha?: string) {
+  const completed = db
+    .select({ id: sections.id })
+    .from(sections)
+    .where(and(eq(sections.designId, designs.id), eq(sections.selected, true), isNotNull(sections.blocks)));
+  const mixed = db
+    .select({ id: sections.id })
+    .from(sections)
+    .where(and(eq(sections.designId, designs.id), isNotNull(sections.sourceHashes)));
+  const baseline =
+    targetSha === undefined
+      ? undefined
+      : and(
+          sql`json_extract(${designs.sourceSnapshot}, '$.commitSha') = ${targetSha}
+            and json_extract(${designs.sourceSnapshot}, '$.dirty') = 0`,
+          notExists(mixed),
+        );
+  return db
+    .select()
+    .from(designs)
+    .where(and(eq(designs.projectId, projectId), exists(completed), baseline))
+    .orderBy(desc(designs.updatedAt), desc(designs.id));
+}
+
 export function createDesignsRepo(db: DbExecutor) {
   return {
+    permissionPolicy(
+      attemptId: string,
+      frozenHashes: ReadonlyMap<string, string> | undefined,
+    ): ReadonlyPermissionPolicy | undefined {
+      const row = db
+        .select({ id: designs.id, mode: designs.permissionMode, intent: designs.title })
+        .from(runs)
+        .innerJoin(designs, eq(runs.designId, designs.id))
+        .where(eq(runs.attemptId, attemptId))
+        .get();
+      if (!row) return undefined;
+      return {
+        mode: row.mode,
+        intent: row.intent,
+        canReadFile: (relPath) => {
+          if (frozenHashes !== undefined) return frozenHashes.has(relPath);
+          return (
+            db
+              .select({ id: files.id })
+              .from(files)
+              .where(and(eq(files.designId, row.id), eq(files.relPath, relPath)))
+              .get() !== undefined
+          );
+        },
+      };
+    },
     insertDesign(design: ProjectDesign): void {
       db.insert(designs).values(fromDesign(design)).run();
     },
     findDesign(id: string): ProjectDesign | undefined {
       const row = db.select().from(designs).where(eq(designs.id, id)).get();
       return row === undefined ? undefined : toDesign(row);
+    },
+    findLatestKnowledgeDesign(projectId: string, targetSha?: string): ProjectDesign | undefined {
+      const row = knowledgeDesigns(db, projectId, targetSha).limit(1).get();
+      return row === undefined ? undefined : toDesign(row);
+    },
+    listKnowledgeDesigns(projectId: string, targetSha?: string): ProjectDesign[] {
+      return knowledgeDesigns(db, projectId, targetSha).all().map(toDesign);
     },
     page(
       filter: { projectId?: string | undefined; query?: string | undefined },
@@ -121,6 +179,7 @@ export function createDesignsRepo(db: DbExecutor) {
           | 'title'
           | 'layoutStyle'
           | 'theme'
+          | 'permissionMode'
           | 'aiReviewEnabled'
           | 'outlineConfirmedAt'
           | 'lastExportedPath'
@@ -130,6 +189,30 @@ export function createDesignsRepo(db: DbExecutor) {
       >,
     ): void {
       db.update(designs).set(patch).where(eq(designs.id, id)).run();
+    },
+    setSourceSnapshot(id: string, snapshot: DesignSourceSnapshot): void {
+      db.update(designs)
+        .set({ sourceSnapshot: JSON.stringify(snapshot) })
+        .where(eq(designs.id, id))
+        .run();
+    },
+    hasSectionSourceHashes(designId: string): boolean {
+      return (
+        db
+          .select({ id: sections.id })
+          .from(sections)
+          .where(and(eq(sections.designId, designId), isNotNull(sections.sourceHashes)))
+          .get() !== undefined
+      );
+    },
+    setSectionSourceHashes(designId: string, sectionId: string, hashes: DesignSourceHashes): void {
+      db.update(sections)
+        .set({ sourceHashes: JSON.stringify(hashes) })
+        .where(and(eq(sections.designId, designId), eq(sections.id, sectionId)))
+        .run();
+    },
+    clearSectionSourceHashes(designId: string): void {
+      db.update(sections).set({ sourceHashes: null }).where(eq(sections.designId, designId)).run();
     },
     deleteDesign(id: string): void {
       db.delete(designs).where(eq(designs.id, id)).run();
@@ -163,8 +246,46 @@ export function createDesignsRepo(db: DbExecutor) {
           .run();
       }
     },
+    findFile(designId: string, fileId: string): DesignFile | undefined {
+      const row = db
+        .select()
+        .from(files)
+        .where(and(eq(files.designId, designId), eq(files.id, fileId)))
+        .get();
+      return row === undefined ? undefined : toFile(row);
+    },
+    fileInventory(designId: string) {
+      return db
+        .select({ relPath: files.relPath, sectionId: files.sectionId })
+        .from(files)
+        .where(eq(files.designId, designId))
+        .orderBy(asc(files.relPath))
+        .all();
+    },
+    sectionFiles(designId: string, sectionId: string): DesignFile[] {
+      return db
+        .select()
+        .from(files)
+        .where(and(eq(files.designId, designId), eq(files.sectionId, sectionId)))
+        .orderBy(asc(files.relPath))
+        .all()
+        .map(toFile);
+    },
     listFiles(designId: string): DesignFile[] {
       return db.select().from(files).where(eq(files.designId, designId)).orderBy(asc(files.relPath)).all().map(toFile);
+    },
+    updateFileHash(designId: string, id: string, contentHash: string): void {
+      db.update(files)
+        .set({ contentHash })
+        .where(and(eq(files.designId, designId), eq(files.id, id)))
+        .run();
+    },
+    deleteFiles(designId: string, ids: readonly string[]): void {
+      for (let offset = 0; offset < ids.length; offset += FILES_PER_BATCH) {
+        db.delete(files)
+          .where(and(eq(files.designId, designId), inArray(files.id, ids.slice(offset, offset + FILES_PER_BATCH))))
+          .run();
+      }
     },
     updateFile(file: DesignFile): void {
       const { id, designId, relPath: _relPath, contentHash: _hash, ...row } = fromFile(file);

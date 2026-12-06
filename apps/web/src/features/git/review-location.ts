@@ -2,8 +2,8 @@ import { type GitReviewDTO, GitReviewTarget, type GitReviewTargetInput } from '@
 
 /** Search params of the workbench page (`/git/:projectId`) that show a review. */
 export type ReviewSearch =
-  | { view: 'changes'; tab: 'review' }
-  | { view: 'commits'; sha: string; parent?: number; tab: 'review' }
+  | { view: 'changes'; tab: 'review'; review: string }
+  | { view: 'commits'; sha: string; parent?: number; tab: 'review'; review: string }
   | { view: 'review'; review: string };
 
 /**
@@ -13,15 +13,17 @@ export type ReviewSearch =
 export function reviewSearch(review: GitReviewDTO): ReviewSearch {
   switch (review.target) {
     case GitReviewTarget.Worktree:
-      return { view: 'changes', tab: 'review' };
+      return { view: 'changes', tab: 'review', review: review.id };
     case GitReviewTarget.Commit:
       return {
         view: 'commits',
         sha: review.to ?? review.from,
         ...(review.parent === null || review.parent === 1 ? {} : { parent: review.parent }),
         tab: 'review',
+        review: review.id,
       };
     case GitReviewTarget.Branch:
+    case GitReviewTarget.Compare:
     case GitReviewTarget.Range:
       return { view: 'review', review: review.id };
   }
@@ -40,6 +42,7 @@ export function reviewTarget(review: GitReviewDTO): GitReviewTargetInput {
       };
     case GitReviewTarget.Branch:
       return { kind: review.target, branch: review.label };
+    case GitReviewTarget.Compare:
     case GitReviewTarget.Range:
       return { kind: review.target, from: review.from, to: review.to ?? review.from };
   }

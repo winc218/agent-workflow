@@ -17,6 +17,8 @@ import { ErrorState } from '../../components/error-state.tsx';
 import { DESIGN_WORKBENCH_COPY } from '../../copy/design-workbench.ts';
 import { DESIGNS_COPY as C, DESIGN_SECTION_LABEL, DESIGN_STATUS_LABEL } from '../../copy/designs.ts';
 import { AttemptView } from '../attempts/attempt-view.tsx';
+import { InboxCard } from '../inbox/inbox-card.tsx';
+import { DesignPermissionPicker } from './design-permission-picker.tsx';
 import { DeleteDesignDialog } from './design-workbench-dialogs.tsx';
 import styles from './designs.module.css';
 import { useGenerateDesign, useReviseDesignOutline, useStopDesign, useUpdateDesignOutline } from './designs.queries.ts';
@@ -125,7 +127,7 @@ export function DesignOutline({ design, model }: { design: DesignDTO; model: str
   const [optimizing, setOptimizing] = useState(false);
   const [instruction, setInstruction] = useState('');
   const latest = design.runs.at(-1);
-  const active = design.activeRunId !== null;
+  const active = design.activeRunId !== null || design.handoffPending;
   const readOnly = design.projectId === null;
   const locked = readOnly || active || update.isPending || optimize.isPending || generate.isPending;
   const canGenerate = design.sections.some((section) => section.selected);
@@ -148,6 +150,7 @@ export function DesignOutline({ design, model }: { design: DesignDTO; model: str
           <h1 className="title">{design.title}</h1>
           <p className="lede">{C.outlineHint}</p>
         </div>
+        <DesignPermissionPicker design={design} />
         <span className="badge">{DESIGN_STATUS_LABEL[design.status]}</span>
         <Button
           icon="trash"
@@ -232,6 +235,7 @@ export function DesignOutline({ design, model }: { design: DesignDTO; model: str
             }}
           />
         )}
+        {!optimizing && optimize.isError && <ErrorState error={optimize.error} />}
         {generate.isError && <ErrorState error={generate.error} />}
         {stop.isError && <ErrorState error={stop.error} />}
         <div className={`row wrap ${styles.formFooter}`}>
@@ -248,13 +252,21 @@ export function DesignOutline({ design, model }: { design: DesignDTO; model: str
           <span className="grow" />
           {!canGenerate && <span className="hint">{C.atLeastOne}</span>}
           <Button
-            variant="primary"
             disabled={locked || !canGenerate || update.isError}
             pending={generate.isPending}
             onClick={() => generate.mutate({ id: design.id, model })}
           >
             {C.generate}
           </Button>
+          {current.every((section) => section.selected) && (
+            <Button
+              variant="primary"
+              disabled={locked || update.isError || design.analyzableCount === 0}
+              onClick={() => optimize.mutate({ id: design.id, model, generateAfterPlanning: true })}
+            >
+              {C.planAndGenerate}
+            </Button>
+          )}
         </div>
       </section>
       {latest !== undefined && (
@@ -263,7 +275,7 @@ export function DesignOutline({ design, model }: { design: DesignDTO; model: str
           {active && (
             <div className="banner" role="status">
               <span className="grow">{DESIGN_STATUS_LABEL[design.status]}</span>
-              {latest.awaitingInput && (
+              {latest.awaitingInput && !design.continuationQuestion && (
                 <Link className="link" to={ROUTES.inbox}>
                   {C.permissions}
                 </Link>
@@ -273,6 +285,7 @@ export function DesignOutline({ design, model }: { design: DesignDTO; model: str
               </Button>
             </div>
           )}
+          {design.continuationQuestion && <InboxCard item={design.continuationQuestion} />}
           <AttemptView attemptId={latest.attempt.id} canAbort={false} foldOnEnd />
         </div>
       )}

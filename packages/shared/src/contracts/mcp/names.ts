@@ -34,6 +34,8 @@ export const McpToolName = {
   SubmitAnswer: 'submit_answer',
   SubmitOutline: 'submit_outline',
   SubmitSlide: 'submit_slide',
+  ReadDesignSection: 'read_design_section',
+  ListDesignFiles: 'list_design_files',
   SubmitDesignOutline: 'submit_design_outline',
   SubmitDesignSection: 'submit_design_section',
   SubmitDesignReview: 'submit_design_review',
@@ -113,10 +115,24 @@ export function isDesignAttemptKind(kind: AttemptKind): kind is DesignAttemptKin
   return DESIGN_ATTEMPT_KINDS.some((candidate) => candidate === kind);
 }
 
-export const DESIGN_MCP_TOOLS: readonly McpToolName[] = [
-  ...new Set(DESIGN_ATTEMPT_KINDS.map((kind) => ATTEMPT_SUBMIT_TOOL[kind])),
-  McpToolName.ReportProgress,
+export const DESIGN_DATABASE_METADATA_KINDS: readonly DesignAttemptKind[] = [
+  AttemptKind.DesignGenerate,
+  AttemptKind.DesignRevise,
 ];
+
+export function designAttemptTools(kind: DesignAttemptKind, databaseMetadata = false): readonly McpToolName[] {
+  return [
+    ATTEMPT_SUBMIT_TOOL[kind],
+    ...(ATTEMPT_SUBMIT_TOOL[kind] === McpToolName.SubmitDesignSection ? [McpToolName.GetSubmissionGuide] : []),
+    McpToolName.ListDesignFiles,
+    McpToolName.ReadDesignSection,
+    McpToolName.ReportProgress,
+    McpToolName.Recall,
+    ...(databaseMetadata && DESIGN_DATABASE_METADATA_KINDS.includes(kind)
+      ? [McpToolName.DbListConnections, McpToolName.DbDescribe]
+      : []),
+  ];
+}
 
 export function isAttemptSubmitTool(name: McpToolName): boolean {
   return name === McpToolName.BrowserSubmitReport || Object.values(ATTEMPT_SUBMIT_TOOL).some((tool) => tool === name);

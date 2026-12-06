@@ -27,6 +27,7 @@ import {
   type OfficeLossItem,
   OPENCODE_ASSISTANT_AGENT,
   type OperationContract,
+  OperationRisk,
   PermissionDecision,
   PermissionMode,
   producedEntity,
@@ -66,7 +67,7 @@ import {
   SessionPurpose,
   ToolCallStatus,
 } from '../opencode/index.ts';
-import { grantKey, type PermissionReviewer, scopedRules } from '../permissions/index.ts';
+import { decidePermission, grantKey, type PermissionReviewer, scopedRules } from '../permissions/index.ts';
 import type { SettingsService } from '../settings/index.ts';
 import { type SkillsService, withUserSkills } from '../skills/index.ts';
 import { type ContextRenderer, localTime } from './assistant.context.ts';
@@ -75,6 +76,7 @@ import { continuationContext } from './assistant.continuation-context.ts';
 import type { AssistantMemory } from './assistant.memory.ts';
 import { recoveryContext } from './assistant.recovery-context.ts';
 import { type Conversation, createAssistantRepo } from './assistant.repo.ts';
+import { createSourceRepo } from './assistant.sources.repo.ts';
 import { createAssistantUsage } from './assistant.usage.ts';
 import { readAssistantHistory } from './assistant-history.ts';
 export type AssistantServiceDeps = {
@@ -156,6 +158,7 @@ const titleOf = (text: string) =>
 export function createAssistantService(deps: AssistantServiceDeps) {
   const { db, unit, events, clock, log, opencode, settings, attachments, context, slots, sessions: dispatch } = deps;
   const repo = createAssistantRepo(db);
+  const sources = createSourceRepo(db);
   // opencode 使用真实路径判断目录边界，macOS 的 /var 等别名也必须先规范化。
   const directory = join(realpathSync(deps.dataDir), ASSISTANT_DIR);
   const live = new Map<string, Live>();
@@ -221,11 +224,18 @@ export function createAssistantService(deps: AssistantServiceDeps) {
   function toDto(
     c: Conversation,
     summary: AssistantUsageDTO = usage.get(c.id),
-    continuationInfo?: { continuation: ReturnType<typeof repo.findContinuation>; sourceAvailable: boolean },
+    continuationInfo?: {
+      sources: ReturnType<typeof sources.list>;
+      continuation: ReturnType<typeof repo.findContinuation>;
+      sourceAvailable: boolean;
+    },
   ): AssistantConversationDTO {
     const state = liveOf(c.id);
     const continuation = continuationInfo === undefined ? repo.findContinuation(c.id) : continuationInfo.continuation;
     return {
+      sources: (continuationInfo?.sources ?? sources.list(c.id))
+        .filter((row) => row.openedAt > 0)
+        .map(({ source, label, openedAt }) => ({ source, label, openedAt })),
       continuation:
         continuation === undefined
           ? null
@@ -257,7 +267,7 @@ export function createAssistantService(deps: AssistantServiceDeps) {
 
   function publish(id: string): AssistantConversationDTO {
     const dto = toDto(get(id));
-    events.publish({ type: ServerEventType.AssistantUpdated, data: dto });
+    unit.publish({ type: ServerEventType.AssistantUpdated, data: dto });
     return dto;
   }
 
@@ -603,20 +613,18 @@ export function createAssistantService(deps: AssistantServiceDeps) {
     }
     const run = async () => {
       const result = await deps.permissionReviewer.native({
-        owner: { conversationId: c.id },
-        sessionAllowed: state.grants.has(grantKey(event)),
         event,
-        call:
-          c.permissionMode === PermissionMode.Assisted ||
-          (event.permission === 'bash' && c.permissionMode === PermissionMode.Ask)
-            ? await state.view.permissionCall(event.callId, clock, signal)
-            : undefined,
+        loadCall: () => state.view.permissionCall(event.callId, clock, signal),
         directory: filesDir(c.id),
         intent: turn.intent,
         mode: c.permissionMode,
-        mutable: true,
+        policy: {
+          owner: { conversationId: c.id },
+          sessionAllowed: state.grants.has(grantKey(event)),
+          mutable: true,
+          baselineRules: assistantPermissionRules(),
+        },
         parentSignal: turn.delegation.signal,
-        baselineRules: assistantPermissionRules(),
         signal,
       });
       if (signal.aborted || state.turn !== turn) return;
@@ -845,28 +853,38 @@ export function createAssistantService(deps: AssistantServiceDeps) {
   }
 
   return {
-    async approveWrite(id: string, operationId: string, input: Record<string, unknown>) {
+    async approveOperation(id: string, operationId: string, risk: OperationRisk, input: Record<string, unknown>) {
+      if (risk === OperationRisk.Read) return true;
       const c = get(id);
-      if (c.permissionMode === PermissionMode.Full) return true;
-      if (c.permissionMode === PermissionMode.Ask) return settings.get('assistant.alwaysAllow').includes(operationId);
-      const state = liveOf(id),
-        turn = state.turn;
-      if (c.permissionMode !== PermissionMode.Assisted || !turn?.intent) return false;
-      // 只允许创建可撤销的本地草稿进入自动审查。发布、删除、设置和未知写操作继续出确认卡。
-      if (operationId !== 'tasks.create' || input.start !== false || input.projectId !== c.projectId) return false;
-      const result = await deps.permissionReviewer.review(turn.intent, { operationId, input }, turn.delegation.signal);
-      if (state.turn !== turn || turn.delegation.signal.aborted || get(id).permissionMode !== PermissionMode.Assisted)
-        return false;
-      record(c, [
-        {
-          kind: TranscriptEntryKind.System,
-          data: {
-            event: TranscriptSystemEvent.PermissionReview,
-            detail: [operationId, result.decision === 'once' ? '批准本次' : '询问你', result.reason].join(' · '),
+      const decision = await decidePermission(c.permissionMode, async (mode) => {
+        if (risk === OperationRisk.Critical) return {};
+        if (mode === PermissionMode.Ask) {
+          return settings.get('assistant.alwaysAllow').includes(operationId) ? { reply: PermissionDecision.Once } : {};
+        }
+        const state = liveOf(id),
+          turn = state.turn;
+        if (!turn?.intent) return {};
+        // 只允许创建可撤销的本地草稿进入自动审查。发布、删除、设置和未知写操作继续出确认卡。
+        if (operationId !== 'tasks.create' || input.start !== false || input.projectId !== c.projectId) return {};
+        const result = await deps.permissionReviewer.review(
+          turn.intent,
+          { operationId, input },
+          turn.delegation.signal,
+        );
+        if (state.turn !== turn || turn.delegation.signal.aborted || get(id).permissionMode !== PermissionMode.Assisted)
+          return {};
+        record(c, [
+          {
+            kind: TranscriptEntryKind.System,
+            data: {
+              event: TranscriptSystemEvent.PermissionReview,
+              detail: [operationId, result.decision === 'once' ? '批准本次' : '询问你', result.reason].join(' · '),
+            },
           },
-        },
-      ]);
-      return result.decision === 'once';
+        ]);
+        return result.decision === 'once' ? { reply: PermissionDecision.Once } : {};
+      });
+      return decision.reply === PermissionDecision.Once && get(id).permissionMode === c.permissionMode;
     },
     delegationSignal(id: string, sessionId: string): AbortSignal | undefined {
       const state = live.get(id);
@@ -902,7 +920,17 @@ export function createAssistantService(deps: AssistantServiceDeps) {
     recall(c: Conversation, input: RecallInput, signal?: AbortSignal) {
       if (!c.opencodeSessionId || sessions.get(c.opencodeSessionId) !== c.id || !c.isolated)
         throw new AppError(ErrorCode.NotFound, 'No current assistant session for recall');
-      return recallPage(opencode, c.opencodeSessionId, filesDir(c.id), input, signal);
+      return recallPage(
+        opencode,
+        {
+          sessionId: c.opencodeSessionId,
+          directory: filesDir(c.id),
+          kind: 'assistant',
+          agent: OPENCODE_ASSISTANT_AGENT,
+        },
+        input,
+        signal,
+      );
     },
     contextSource(id: string) {
       const c = get(id);
@@ -914,6 +942,7 @@ export function createAssistantService(deps: AssistantServiceDeps) {
       };
     },
     get: (id: string): AssistantConversationDTO => toDto(get(id)),
+    permissionMode: (id: string): PermissionMode => get(id).permissionMode,
     /** The MCP servers the user added to opencode themself (28 §4); the app's own two are not theirs to manage. */
     async externalMcp(): Promise<ExternalMcpServerDTO[]> {
       const servers = await opencode.mcpStatus(directory);
@@ -925,6 +954,7 @@ export function createAssistantService(deps: AssistantServiceDeps) {
     list: (): AssistantConversationDTO[] => {
       const conversations = repo.listConversations();
       const summaries = usage.summaries(conversations.map((c) => c.id));
+      const byConversation = Map.groupBy(sources.list(), (row) => row.conversationId);
       const ids = new Set(conversations.map((c) => c.id));
       const continuations = new Map(repo.listContinuations().map((c) => [c.conversationId, c]));
       return conversations.map((c) => {
@@ -933,6 +963,7 @@ export function createAssistantService(deps: AssistantServiceDeps) {
         const continuation = continuations.get(c.id);
         return toDto(c, summary, {
           continuation,
+          sources: byConversation.get(c.id) ?? [],
           sourceAvailable: continuation !== undefined && ids.has(continuation.sourceConversationId),
         });
       });
@@ -1264,6 +1295,8 @@ export function createAssistantService(deps: AssistantServiceDeps) {
     /** 确认结果与待发消息由调用者在同一事务提交，提交后才能发送。 */
     queueMessage,
     flush,
+    flushLater,
+    publish,
 
     async abort(id: string): Promise<AssistantConversationDTO> {
       await stopTurn(id, AssistantTurnEvent.Abort);

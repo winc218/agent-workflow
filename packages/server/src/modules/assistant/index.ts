@@ -2,6 +2,7 @@ import type { Prompts } from '@aw/builtin';
 import {
   AppError,
   actAssistantBrowserOp,
+  askKnowledgeOp,
   assistantBrowserActionSchema,
   assistantBrowserConfirmationSchema,
   assistantToolName,
@@ -25,6 +26,8 @@ import {
   MCP_ASSISTANT_PATH,
   MCP_ASSISTANT_SERVER_NAME,
   McpToolName,
+  openAssistantSourceOp,
+  readAssistantSourceOp,
   recallInputSchema,
   recallOutputSchema,
   UiMode,
@@ -61,9 +64,10 @@ import { assistantOperations, confirmedBrowserOperation } from './assistant.oper
 import { registerAssistantRoutes } from './assistant.routes.ts';
 import { type AssistantServiceDeps, createAssistantService } from './assistant.service.ts';
 import { createAssistantSnapshots } from './assistant.snapshots.ts';
+import { createSourceHandoff } from './assistant.sources.ts';
 import { completeAssistantTaskInput } from './assistant.task-input.ts';
 import { createTaskRelay } from './assistant.tasks.ts';
-import { createAssistantToolRegistry, NEEDS_CONFIRMATION_INSTRUCTION, operationTools } from './assistant.tools.ts';
+import { createAssistantToolRegistry, operationTools } from './assistant.tools.ts';
 import { createWhisperService } from './assistant.whisper.ts';
 
 export type { AssistantService } from './assistant.service.ts';
@@ -72,6 +76,9 @@ export type AssistantModuleDeps = Omit<AssistantServiceDeps, 'context' | 'memory
   /** Bearer token of `/mcp/assistant`, separate from the execution MCP's (D25). */
   token: string;
   prompts: Prompts;
+  functionalTests: import('../functional-tests/index.ts').FunctionalTestsService;
+  inbox: import('../inbox/index.ts').InboxService;
+  designs: import('../designs/index.ts').DesignsService;
   tasks: TasksService;
   projects: ProjectsService;
   workflows: WorkflowsService;
@@ -118,6 +125,11 @@ export function createAssistantModule(deps: AssistantModuleDeps) {
     if (impl.contract.id === createAssistantMemoryOp.id) return saveConfirmedMemory(memory, conversationId, input);
     if (analysisRelay.handles(impl)) return analysisRelay.run(conversationId, input);
     if (breakdownRelay.handles(impl)) return breakdownRelay.run(conversationId, impl, input);
+    if (impl.contract.id === askKnowledgeOp.id)
+      return taskRelay.run(conversationId, impl, {
+        ...askKnowledgeOp.input.parse(input),
+        permissionMode: conversations.permissionMode(conversationId),
+      });
     return taskRelay.run(conversationId, impl, input);
   };
   const confirmations = createConfirmations({
@@ -128,15 +140,13 @@ export function createAssistantModule(deps: AssistantModuleDeps) {
       [...deps.operations, ...memoryOperations, confirmedBrowserOperation].map((impl) => [impl.contract.id, impl]),
     ),
   });
-  const relay = createKnowledgeRelay({ ...deps, conversations });
+  const handoff = createSourceHandoff(deps, conversations);
+  const relay = createKnowledgeRelay({ ...deps, conversations, handoff });
   const projectStarts = [createTaskOp.id, createBatchOp.id, createInitiativeOp.id, createScheduleOp.id];
   const registry = createAssistantToolRegistry(
     [
       ...operationTools(deps.operations, {
-        approveWrite: conversations.approveWrite,
-        run,
-        requestConfirmation: confirmations.request,
-        recordProduced: conversations.recordProduced,
+        dispatch: confirmations.dispatch,
         deferred: new Map(KNOWLEDGE_QUESTION_OPS.map((id) => [id, relay.researching])),
         completions: new Map([
           [
@@ -228,7 +238,7 @@ export function createAssistantModule(deps: AssistantModuleDeps) {
         description:
           'Act on the user-selected preview after the user enables control. First call browser_read for refs. ' +
           'Filtering, viewing, same-origin links, typing and selecting may run under one grant with writes blocked. ' +
-          'Submitting, sending, deleting, unrecognized buttons, keystrokes and explicit writes require individual confirmation. ' +
+          'Submitting, sending, deleting, unrecognized buttons, keystrokes and explicit writes follow the conversation approval mode. ' +
           'If the user has taken control, let them finish. Use write only when the method and ' +
           'path are known. Never retry a blocked request on your own. The user handles credentials and verification codes.',
         input: assistantBrowserActionSchema,
@@ -239,12 +249,7 @@ export function createAssistantModule(deps: AssistantModuleDeps) {
             assistantBrowserActionSchema.parse(input),
           );
           if ('output' in result) return result.output;
-          const confirmation = confirmations.request(conversation.id, actAssistantBrowserOp.id, result.confirmation);
-          return {
-            status: 'needs_confirmation',
-            confirmation_id: confirmation.id,
-            instruction: NEEDS_CONFIRMATION_INSTRUCTION,
-          };
+          return confirmations.dispatch(conversation.id, actAssistantBrowserOp.id, result.confirmation);
         },
       },
       {
@@ -276,6 +281,8 @@ export function createAssistantModule(deps: AssistantModuleDeps) {
         return { items: deps.databaseInvestigations.list({ owner: { kind, id }, projectId }) };
       }),
       ...memoryOperations,
+      implement(readAssistantSourceOp, ({ source }) => handoff.read(source)),
+      implement(openAssistantSourceOp, ({ source }) => handoff.open(source)),
       ...assistantOperations(
         conversations,
         confirmations,

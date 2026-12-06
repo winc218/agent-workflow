@@ -33,6 +33,36 @@ Each task gets its own branch and Git worktree. Tasks can run in parallel withou
 
 The app and its task data run locally. **Local-first does not mean offline inference:** model calls send relevant context to your configured provider. Optional hosting and network features contact their respective services.
 
+## Workflow permissions and desktop stability (v1.8.6)
+
+Tasks set to Full Access use that choice during planning, execution, and review. Quitting the desktop app stops its managed OpenCode servers. The Start button stays in place once a workflow is selected, and long task titles wrap in lists.
+
+## Resume project design sessions (v1.8.5)
+
+After context compaction, the design session receives its chapter target and submission requirements again. It can retrieve the latest validation error and correct the chapter. If it still responds with text after one automatic reminder, the workbench lets you continue the same session or send more guidance. The choice survives a page refresh. Once the chapter is saved, generation moves on to the next chapter.
+
+## Read-only Bash searches and comparisons (v1.8.4)
+
+Project designs can automatically approve supported pipelines such as `grep | sort -u | comm` over files in the design inventory. The app checks each stage and input file. Output redirection, files outside the project, and unrecognized commands still require your approval.
+
+## Approval settings for project designs (v1.8.3)
+
+Choose an approval mode when creating a design, or change it from the outline or the workbench during generation. The next permission request uses the new mode, including requests from later chapters, retries, and reviews. You can automatically approve verified read-only operations. Approval cards that are already open still require your decision.
+
+## Use project designs across workflows (v1.8.2)
+
+- Ask the assistant which modules or transactions a file change could affect, or inspect the same preliminary impact in a task's delivery card. Impact screening and post-merge freshness checks run locally. Starting a Git review or an incremental design update through the assistant requires confirmation each time.
+- Create presentations from a design, Git review, or version comparison. The presentation keeps a snapshot of its source material. Selected regression checks can also prefill a functional test task.
+- Requirements breakdowns, detailed design tasks, and project Q&A can use a compact index of an existing design. The new data explorer template follows source evidence through tables, SQL mappings, and transaction boundaries. A linked database can supply table, column, and index metadata.
+
+## Project design in Git reviews and version comparisons (v1.8.0)
+
+- **Check whether a design is stale.** Open the design workbench to see how many files changed in the working directory and which chapters they affect. This check runs locally with zero model calls.
+- **Review the business impact of a commit.** The Git workbench uses files, call relationships, and transaction flows from the design to identify potentially affected modules. The AI reviewer then checks those candidates against the target revision’s source and diff. Four tabs cover the overview, business impact, code findings, and regression checks.
+- **Compare two revisions directly.** With `compare`, read the two selected commits’ source side by side and inspect changes to modules and transaction flows. The report shows how closely each design snapshot matches its endpoint. Existing `range` reviews still start at the merge base.
+- **Update selected chapters.** Confirm the affected chapters you want to update. The workbench freezes the source when the update starts and saves each chapter’s previous version. The global baseline advances only after all affected chapters update successfully. A partial or interrupted run keeps completed work and flags the remaining chapters on the next check.
+- **Share reports offline.** Export a commit review or a two-revision comparison as self-contained HTML that opens offline and requires no CDN.
+
 ## What can it do?
 
 | Area | Capabilities |
@@ -44,7 +74,8 @@ The app and its task data run locally. **Local-first does not mean offline infer
 | Parallel work | Independent tasks, batch runs, scheduled workflows, and larger initiatives split into stages and work packages. Scheduled execution still leaves merging to you. |
 | Delivery | File diffs, local merge strategies, GitHub PRs / GitLab MRs, and a feedback loop for selected review comments. |
 | Browser preview | Start a preview in a task's worktree; inspect the same page the AI uses, with desktop, tablet, and phone sizes. |
-| Project knowledge | Read-only questions about code, documents, and linked databases, with citations. Web search is separately controlled and off by default. |
+| Project knowledge | Read-only questions about code, documents, and linked databases, with citations. Each knowledge conversation has its own approval mode. A new question delegated by the assistant inherits its conversation’s mode. Web search is separately controlled and off by default. |
+| Project design | Explore modules and files, or filter transactions by code, channel and version. Trace fields and transaction boundaries back to cited source lines. AI can plan and generate chapters in separate sessions. The offline HTML report keeps the interactive graph and cited excerpts. |
 | Assistant and documents | Use the in-app assistant, delegate text or image analysis to specialist agents, work with Word / Excel files, and create presentations for PowerPoint or PDF export. |
 | Professional mode | Custom workflows and roles, plan editing, a Git workbench, read-only database access for AI, and usage / quality views. |
 

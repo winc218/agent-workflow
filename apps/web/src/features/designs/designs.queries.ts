@@ -7,6 +7,9 @@ import {
   exportDesignOp,
   generateDesignOp,
   getDesignOp,
+  getDesignSourceOp,
+  getDesignStalenessOp,
+  incrementalUpdateDesignOp,
   listDesignsOp,
   listDesignTemplatesOp,
   type OperationContract,
@@ -26,6 +29,19 @@ import { queryKeys } from '../../api/query-keys.ts';
 
 export const designQuery = (id: string) =>
   queryOptions({ queryKey: queryKeys.design(id), queryFn: () => callOperation(getDesignOp, { id }) });
+
+export const designStalenessQuery = (id: string, commitSha?: string) =>
+  queryOptions({
+    queryKey: [...queryKeys.design(id), 'staleness', ...(commitSha === undefined ? [] : [commitSha])],
+    queryFn: () => callOperation(getDesignStalenessOp, { id, commitSha }),
+  });
+
+export const designSourceQuery = (id: string, fileId: string) =>
+  queryOptions({
+    queryKey: [...queryKeys.design(id), 'source', fileId],
+    queryFn: () => callOperation(getDesignSourceOp, { id, fileId }),
+    refetchOnMount: 'always',
+  });
 
 export const designPagesQuery = (filter: { projectId?: string; query?: string }) =>
   infiniteQueryOptions({
@@ -48,7 +64,8 @@ function useDesignMutation<I extends z.ZodObject>(operation: OperationContract<I
     mutationFn: (input: z.input<I>) => callOperation(operation, input),
     onSuccess: (design: DesignDTO) => {
       client.setQueryData(queryKeys.design(design.id), design);
-      return client.invalidateQueries({ queryKey: queryKeys.designs });
+      // 写请求已返回保存后的设计，后台刷新不应继续锁住工作台上的操作。
+      void client.invalidateQueries({ queryKey: queryKeys.designs });
     },
   });
 }
@@ -58,6 +75,7 @@ export const useUpdateDesign = () => useDesignMutation(updateDesignOp);
 export const useUpdateDesignOutline = () => useDesignMutation(updateDesignOutlineOp);
 export const useReviseDesignOutline = () => useDesignMutation(reviseDesignOutlineOp);
 export const useGenerateDesign = () => useDesignMutation(generateDesignOp);
+export const useIncrementalUpdateDesign = () => useDesignMutation(incrementalUpdateDesignOp);
 export const useReviseDesignSection = () => useDesignMutation(reviseDesignSectionOp);
 export const useRestoreDesignSection = () => useDesignMutation(restoreDesignSectionOp);
 export const useReviewDesign = () => useDesignMutation(reviewDesignOp);
@@ -74,11 +92,15 @@ export function useStopDesign() {
   });
 }
 
-export function useDeleteDesign() {
+export function useDeleteDesign(onDeleted: () => Promise<void>) {
   const client = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => callOperation(deleteDesignOp, { id }),
-    onSuccess: () => client.invalidateQueries({ queryKey: queryKeys.designs }),
+    onSuccess: async () => {
+      // 删除事件可能先让详情页卸载，变更回调仍需完成导航。
+      await onDeleted();
+      await client.invalidateQueries({ queryKey: queryKeys.designs });
+    },
   });
 }
 

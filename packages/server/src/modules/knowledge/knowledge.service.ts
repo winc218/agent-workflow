@@ -25,6 +25,7 @@ import {
   KnowledgeTurnStatus,
   knowledgeTurnStatusOf,
   type ListKnowledgeQuery,
+  PermissionMode,
   ServerEventType,
   SessionAgent,
   type SubmitAnswerInput,
@@ -55,6 +56,7 @@ export type KnowledgeServiceDeps = {
   inbox: InboxService;
   settings: SettingsService;
   prompts: Prompts;
+  projectDesignContext: (projectId: string) => string;
   /** What the researcher read with the browser, for its `web` citations' excerpts (29 §2.8). */
   browser: Pick<BrowserService, 'pageText'>;
 };
@@ -146,6 +148,7 @@ export function createKnowledgeService(deps: KnowledgeServiceDeps) {
       id: conversation.id,
       title: conversation.title,
       sources: conversation.sources,
+      permissionMode: conversation.permissionMode,
       project: {
         id: project.id,
         name: project.name,
@@ -209,6 +212,7 @@ export function createKnowledgeService(deps: KnowledgeServiceDeps) {
     const turns = repo.listTurns(conversation.id);
     const previous = turns.at(-1);
     const attemptId = randomUUID();
+    const { code, docs } = conversation.sources;
     const started = attempts.dispatchObjectAttempt({
       purpose: SessionPurpose.Knowledge,
       previousId: previous?.attemptId,
@@ -218,6 +222,7 @@ export function createKnowledgeService(deps: KnowledgeServiceDeps) {
         model,
         agent: SessionAgent.Researcher,
         system: undefined,
+        web: conversation.sources.web,
       }),
       first: () => ({
         id: attemptId,
@@ -230,11 +235,12 @@ export function createKnowledgeService(deps: KnowledgeServiceDeps) {
         directory: project.repoPath,
         title: `${SESSION_TITLE_PREFIX} · ${conversation.title}`,
         model,
-        prompt: renderTemplate(prompts[PromptName.StartResearch], {
-          projectName: project.name,
-          question,
-          sources: describeSources(conversation),
-        }),
+        prompt:
+          renderTemplate(prompts[PromptName.StartResearch], {
+            projectName: project.name,
+            question,
+            sources: describeSources(conversation),
+          }) + (previous === undefined && (code || docs) ? deps.projectDesignContext(project.id) : ''),
         web: conversation.sources.web,
       }),
     });
@@ -324,6 +330,7 @@ export function createKnowledgeService(deps: KnowledgeServiceDeps) {
         return {
           id: conversation.id,
           title: conversation.title,
+          permissionMode: conversation.permissionMode,
           project: { id: conversation.projectId, name: projectNameOf(projectList, conversation.projectId) },
           turnCount: turns.filter((t) => t.conversationId === conversation.id).length,
           latest: {
@@ -341,7 +348,13 @@ export function createKnowledgeService(deps: KnowledgeServiceDeps) {
     },
 
     /** A new conversation and its first question (`knowledge.ask`). */
-    async ask({ projectId, question, sources, model }: AskKnowledgeRequest): Promise<KnowledgeConversationDTO> {
+    async ask({
+      projectId,
+      question,
+      sources,
+      model,
+      permissionMode = PermissionMode.Ask,
+    }: AskKnowledgeRequest): Promise<KnowledgeConversationDTO> {
       projects.getRecord(projectId);
       assertDatabaseSelectable(projectId, sources);
       attempts.requireReady();
@@ -351,12 +364,22 @@ export function createKnowledgeService(deps: KnowledgeServiceDeps) {
         projectId,
         title: firstLine(question),
         sources,
+        permissionMode,
         createdAt: now,
         updatedAt: now,
       };
       repo.insertConversation(conversation);
       await startTurn(conversation, question, model);
       return detail(conversation.id);
+    },
+
+    setPermissionMode(id: string, permissionMode: PermissionMode): KnowledgeConversationDTO {
+      mustFind(id);
+      unit.transact(() => {
+        repo.setPermissionMode(id, permissionMode, clock.now());
+        publish(id);
+      });
+      return detail(id);
     },
 
     /** The next question of a conversation whose previous one finished (`knowledge.followUp`). */

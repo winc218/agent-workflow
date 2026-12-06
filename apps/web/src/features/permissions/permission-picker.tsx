@@ -8,12 +8,12 @@ import styles from './permission-picker.module.css';
 export function PermissionPicker({
   value,
   onChange,
-  task = false,
+  scope = 'conversation',
   disabled = false,
 }: {
   value: PermissionMode;
   onChange(mode: PermissionMode): void;
-  task?: boolean;
+  scope?: 'conversation' | 'task' | 'knowledge' | 'design';
   disabled?: boolean;
 }) {
   const [open, setOpen] = useState(false),
@@ -55,7 +55,8 @@ export function PermissionPicker({
       window.removeEventListener('scroll', place, true);
     };
   }, [open]);
-  const label = task ? C.task : C.conversation;
+  const readonlyCopy = scope === 'knowledge' || scope === 'design' ? C[scope] : undefined;
+  const label = scope === 'task' || scope === 'conversation' ? C[scope] : C[scope].label;
   return (
     <>
       <button
@@ -66,20 +67,21 @@ export function PermissionPicker({
         disabled={disabled}
         aria-expanded={open}
         aria-controls={open ? id : undefined}
-        aria-label={label + ' · ' + C[value].name}
+        aria-label={`${label} · ${C[value].name}`}
         onClick={() => setOpen(!open)}
       >
-        {task ? label + ' · ' : ''}
+        {scope === 'task' || scope === 'design' ? `${label} · ` : ''}
         {C[value].name}
       </button>
       {open &&
         createPortal(
           <fieldset id={id} ref={panel} className={styles.panel} style={position} aria-label={label}>
-            <span className="hint">{C.question}</span>
+            <span className="hint">{scope === 'design' ? C.design.hint : C.question}</span>
             {Object.values(PermissionMode).map((m) => (
               <button
                 key={m}
                 type="button"
+                disabled={disabled}
                 aria-pressed={m === value}
                 data-full={m === PermissionMode.Full}
                 onClick={() => {
@@ -91,7 +93,7 @@ export function PermissionPicker({
                 <Icon name={m === PermissionMode.Full ? 'alert' : 'shield'} size="sm" />
                 <span>
                   <strong>{C[m].name}</strong>
-                  <small>{C[m].description}</small>
+                  <small>{m !== PermissionMode.Full && readonlyCopy ? readonlyCopy[m] : C[m].description}</small>
                 </span>
                 {m === value && <Icon name="check" size="sm" />}
               </button>

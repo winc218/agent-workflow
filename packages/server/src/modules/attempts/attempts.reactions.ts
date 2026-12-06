@@ -10,9 +10,9 @@ import {
   AttemptStatus,
   ErrorCode,
   InboxKind,
+  isDesignAttemptKind,
   MCP_TOOL_PREFIX,
   McpToolName,
-  PermissionMode,
   TranscriptSystemEvent,
 } from '@aw/shared';
 import type { Clock } from '../../core/clock.ts';
@@ -28,7 +28,12 @@ import {
   OpencodeEventType,
   ToolCallStatus,
 } from '../opencode/index.ts';
-import { grantKey, type PermissionReviewer, type TaskPermissionPolicy } from '../permissions/index.ts';
+import {
+  grantKey,
+  type PermissionReviewer,
+  type ReadonlyPermissionPolicy,
+  type TaskPermissionPolicy,
+} from '../permissions/index.ts';
 import type { Attempt } from './attempts.repo.ts';
 import { type AttemptState, errorOf, type LiveSession, systemEntry } from './attempts.state.ts';
 
@@ -49,6 +54,7 @@ export function watchSessions(
   deps: {
     settings: { get(key: 'ai.contextEngine'): boolean };
     taskPolicy(id: string): TaskPermissionPolicy;
+    readonlyPolicy(kind: AttemptKind, id: string): ReadonlyPermissionPolicy | undefined;
     permissionReviewer: PermissionReviewer;
     opencode: OpencodeClient;
     prompts: Prompts;
@@ -115,12 +121,25 @@ export function watchSessions(
       stall.continued = true;
     }
     const messages = session.pendingAnswers.splice(0);
+    if (messages.length > 0 && session.designContinuation) messages.push(session.designContinuation.prompt);
     if (stall !== null) messages.unshift(deps.prompts[PromptName.ModelStalled]);
     if (messages.length > 0) {
       await send(attempt, session, messages.join('\n\n'));
       return;
     }
     if (attempt.nudges >= ATTEMPT_MAX_NUDGES) {
+      if (session.designContinuation) {
+        state.inbox.create({
+          kind: InboxKind.Question,
+          attemptId: attempt.id,
+          nodeId: null,
+          taskId: null,
+          title: session.designContinuation.title,
+          payload: { continueDesign: true, blocking: true },
+        });
+        state.park(session, attempt);
+        return;
+      }
       move(attempt, AttemptEvent.NoResult, {
         code: ErrorCode.AttemptNoResult,
         message: 'Session went idle without submitting a result',
@@ -135,12 +154,13 @@ export function watchSessions(
     await send(
       attempt,
       session,
-      renderTemplate(deps.prompts[PromptName.Nudge], {
-        submitTool:
-          session.submitTool === null
-            ? 'the submission tool named in your instructions'
-            : `\`${MCP_TOOL_PREFIX}${session.submitTool}\``,
-      }),
+      session.designContinuation?.prompt ??
+        renderTemplate(deps.prompts[PromptName.Nudge], {
+          submitTool:
+            session.submitTool === null
+              ? 'the submission tool named in your instructions'
+              : `\`${MCP_TOOL_PREFIX}${session.submitTool}\``,
+        }),
     );
   }
 
@@ -187,13 +207,11 @@ export function watchSessions(
   function routePermission(attempt: Attempt, session: LiveSession, event: PermissionEvent) {
     if (session.seenPermissions.has(event.permissionId)) return;
     session.seenPermissions.add(event.permissionId);
-    if (attempt.taskId === null) {
-      onPermission(attempt, event);
-      return;
-    }
-    const taskId = attempt.taskId,
-      policy = deps.taskPolicy(taskId);
-    if (policy.mode === PermissionMode.Ask && attempt.permissionBaseline === null && event.permission !== 'bash') {
+    const taskId = attempt.taskId;
+    const currentPolicy = () =>
+      taskId === null ? deps.readonlyPolicy(attempt.kind, attempt.id) : { ...deps.taskPolicy(taskId), taskId };
+    const policy = currentPolicy();
+    if (!policy) {
       onPermission(attempt, event);
       return;
     }
@@ -203,21 +221,23 @@ export function watchSessions(
     const signal = AbortSignal.any([ticket.signal, session.permissionStop.signal]);
     const decide = async () => {
       const result = await deps.permissionReviewer.native({
-        owner: { taskId, projectId: attempt.projectId },
-        sessionAllowed: session.grants.has(grantKey(event)),
         event,
-        call:
-          policy.mode === PermissionMode.Assisted || (event.permission === 'bash' && policy.mode === PermissionMode.Ask)
-            ? await session.view.permissionCall(event.callId, deps.clock, signal)
-            : undefined,
+        loadCall: () => session.view.permissionCall(event.callId, deps.clock, signal),
         directory: session.directory,
         intent: policy.intent,
-        checkCommand: policy.checkCommand,
         mode: policy.mode,
-        mutable: attempt.permissionBaseline !== null,
         parentSignal: session.permissionStop.signal,
-        baselineRules: attempt.permissionBaseline ?? [],
         signal,
+        policy:
+          'canReadFile' in policy
+            ? policy
+            : {
+                owner: { taskId: policy.taskId, projectId: attempt.projectId },
+                sessionAllowed: session.grants.has(grantKey(event)),
+                checkCommand: policy.checkCommand,
+                mutable: attempt.permissionBaseline !== null,
+                baselineRules: attempt.permissionBaseline ?? [],
+              },
       });
       if (signal.aborted) return;
       if (result.reason)
@@ -226,12 +246,12 @@ export function watchSessions(
             TranscriptSystemEvent.PermissionReview,
             [
               event.permission,
-              result.reply && deps.taskPolicy(taskId).mode === policy.mode ? '批准本次' : '询问你',
+              result.reply && currentPolicy()?.mode === policy.mode ? '批准本次' : '询问你',
               result.reason,
             ].join(' · '),
           ),
         ]);
-      if (result.reply === undefined || deps.taskPolicy(taskId).mode !== policy.mode) {
+      if (result.reply === undefined || currentPolicy()?.mode !== policy.mode) {
         onPermission(attempt, event, result.reason, result.bashGrant);
         return;
       }
@@ -265,8 +285,12 @@ export function watchSessions(
         directory: event.directory,
         permission: event.permission,
         patterns: event.patterns,
-        ...(event.permission === 'bash' && attempt.taskId !== null
-          ? { bashGrant: bashGrant ?? null, projectGrantAvailable: attempt.projectId !== null }
+        ...(event.permission === 'bash' &&
+        (attempt.taskId !== null || attempt.kind === AttemptKind.Research || isDesignAttemptKind(attempt.kind))
+          ? {
+              bashGrant: bashGrant ?? null,
+              projectGrantAvailable: attempt.taskId !== null && attempt.projectId !== null,
+            }
           : {}),
         ...(reason ? { reason } : {}),
       },
@@ -308,7 +332,13 @@ export function watchSessions(
   function interruptActive(runtimeLost = false): void {
     for (const attempt of repo.listByStatus(ACTIVE_ATTEMPT_STATUSES)) {
       if (runtimeLost && isLocal(attempt.id)) continue;
-      if (attempt.status === AttemptStatus.Running && state.waitsForAnswer(attempt.id)) continue;
+      // 设计队列与增量工作区由当前运行持有；重启后按已保存章节恢复。
+      if (
+        attempt.status === AttemptStatus.Running &&
+        !isDesignAttemptKind(attempt.kind) &&
+        state.waitsForAnswer(attempt.id)
+      )
+        continue;
       record(attempt, [systemEntry(TranscriptSystemEvent.RuntimeLost)]);
       move(attempt, AttemptEvent.RuntimeLost);
     }
@@ -348,7 +378,7 @@ export function watchSessions(
       session.recovery.phase = 'resuming';
       session.contextOverflow = null;
       const continuation = [
-        'Continue the original task from the compacted context.',
+        session.designContinuation?.prompt ?? 'Continue the original task from the compacted context.',
         ...session.pendingAnswers.splice(0),
       ];
       await state.send(session, continuation.join('\n\n'), messageId);

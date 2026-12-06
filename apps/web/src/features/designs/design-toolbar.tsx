@@ -1,11 +1,10 @@
 import {
   DESIGN_TITLE_MAX_CHARS,
+  DeckMaterialKind,
   type DesignDTO,
   DesignStatus,
   designLayoutStyleSchema,
   StatusTone,
-  THEME_IDS,
-  themeIdSchema,
 } from '@aw/shared';
 import { Link } from '@tanstack/react-router';
 import { useState } from 'react';
@@ -17,7 +16,8 @@ import { StatusBadge } from '../../components/status-badge.tsx';
 import { COMMON_COPY } from '../../copy/common.ts';
 import { DESIGN_WORKBENCH_COPY as C } from '../../copy/design-workbench.ts';
 import { DESIGN_LAYOUT_LABEL, DESIGN_STATUS_LABEL } from '../../copy/designs.ts';
-import { THEME_LABEL } from '../../copy/themes.ts';
+import { PPT_COPY } from '../../copy/ppt.ts';
+import { DesignPermissionPicker } from './design-permission-picker.tsx';
 import styles from './design-workbench.module.css';
 import { useUpdateDesign } from './designs.queries.ts';
 
@@ -107,6 +107,7 @@ function DesignTitle({ design, disabled }: { design: DesignDTO; disabled: boolea
 
 export function DesignToolbar({
   design,
+  changedFilesCount,
   busy,
   canGenerate,
   follow,
@@ -124,6 +125,7 @@ export function DesignToolbar({
   runtimeLabel,
 }: {
   design: DesignDTO;
+  changedFilesCount: number | undefined;
   busy: boolean;
   canGenerate: boolean;
   follow: boolean;
@@ -160,7 +162,13 @@ export function DesignToolbar({
         </div>
         <div className={styles.headline}>
           <DesignTitle design={design} disabled={busy} />
-          <StatusBadge tone={statusTone(design.status)} label={DESIGN_STATUS_LABEL[design.status]} />
+          <StatusBadge
+            tone={design.handoffPending ? StatusTone.Run : statusTone(design.status)}
+            label={design.handoffPending ? C.handoffPending : DESIGN_STATUS_LABEL[design.status]}
+          />
+          {changedFilesCount !== undefined && (
+            <StatusBadge tone={StatusTone.Warn} label={C.staleBadge(changedFilesCount)} />
+          )}
         </div>
         <div className={styles.meta}>
           <span className="mono" title={design.sourceSnapshot.dirty ? C.dirty : undefined}>
@@ -172,6 +180,7 @@ export function DesignToolbar({
         </div>
       </div>
       <div className={styles.actions}>
+        <DesignPermissionPicker design={design} />
         <fieldset className={styles.segment} aria-label={C.mode}>
           <Button size="sm" variant="ghost" aria-pressed={follow} onClick={() => onFollow(true)}>
             {C.follow}
@@ -225,6 +234,16 @@ export function DesignToolbar({
             <Icon name="sliders" />
           </summary>
           <div className={styles.preferences}>
+            {design.doneSections > 0 && (
+              <Link
+                to={ROUTES.deckNew}
+                search={{ kind: DeckMaterialKind.Design, refId: design.id, projectId: design.projectId ?? undefined }}
+                className="btn sm"
+              >
+                <Icon name="slides" size="sm" />
+                {PPT_COPY.makeLinkedDeck}
+              </Link>
+            )}
             <label className="col">
               <span>{C.layout}</span>
               <select
@@ -241,23 +260,6 @@ export function DesignToolbar({
                 {Object.entries(DESIGN_LAYOUT_LABEL).map(([id, label]) => (
                   <option key={id} value={id}>
                     {label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="col">
-              <span>{C.theme}</span>
-              <select
-                className="select"
-                disabled={update.isPending || design.projectId === null}
-                value={design.theme}
-                onChange={(event) =>
-                  update.mutate({ id: design.id, theme: themeIdSchema.parse(event.currentTarget.value) })
-                }
-              >
-                {THEME_IDS.map((theme) => (
-                  <option key={theme} value={theme}>
-                    {THEME_LABEL[theme]}
                   </option>
                 ))}
               </select>

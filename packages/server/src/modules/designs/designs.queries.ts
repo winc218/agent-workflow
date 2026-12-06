@@ -4,17 +4,22 @@ import {
   AttemptKind,
   type AttemptSummaryDTO,
   type DesignDTO,
+  DesignKnowledgeMatch,
   DesignRunKind,
+  DesignStatus,
   type DesignSummaryDTO,
   designStatusOf,
   ErrorCode,
+  InboxKind,
   type ListDesignsQuery,
   type ListDesignsResponse,
 } from '@aw/shared';
 import type { AttemptsService } from '../attempts/index.ts';
 import type { InboxService } from '../inbox/index.ts';
 import type { ProjectsService } from '../projects/index.ts';
+import { type KnowledgeSelection, readProjectKnowledge } from './designs.knowledge.ts';
 import type { createDesignsRepo, DesignRun, ProjectDesign } from './designs.repo.ts';
+import type { DesignRuns } from './designs.runs.ts';
 
 type DesignRefs = Pick<DesignSummaryDTO, 'project' | 'totalSections' | 'doneSections' | 'analyzedCount'>;
 type SectionCounts = Pick<DesignRefs, 'totalSections' | 'doneSections'>;
@@ -23,6 +28,7 @@ type DesignQueryDeps = {
   projects: Pick<ProjectsService, 'list' | 'getRecord'>;
   attempts: Pick<AttemptsService, 'summaries'>;
   inbox: Pick<InboxService, 'listOpen'>;
+  runs: Pick<DesignRuns, 'hasPendingHandoff'>;
 };
 
 const runKinds: Partial<Record<AttemptKind, DesignRunKind>> = {
@@ -51,12 +57,7 @@ function summaryOf(
     id: design.id,
     title: design.title,
     projectId: design.projectId,
-    status: designStatusOf({
-      outlineConfirmed: design.outlineConfirmedAt !== null,
-      totalSections,
-      doneSections,
-      latestRun: latest === null ? null : { kind: latest.kind, status: latest.attempt.status },
-    }),
+    status: statusOf(design, { totalSections, doneSections }, latest),
     templateKey: design.templateKey,
     templateName: design.templateSnapshot.name,
     branch,
@@ -68,7 +69,50 @@ function summaryOf(
   };
 }
 
-export function createDesignQueries({ repo, projects, attempts, inbox }: DesignQueryDeps) {
+function statusOf(design: ProjectDesign, counts: SectionCounts, latest: ReturnType<typeof attemptOf> | null) {
+  return designStatusOf({
+    outlineConfirmed: design.outlineConfirmedAt !== null,
+    ...counts,
+    latestRun: latest === null ? null : { kind: latest.kind, status: latest.attempt.status },
+  });
+}
+
+/** 工作流和交付只使用当前为 ready 的设计。历史 Git 审查允许部分完成的参考设计。 */
+export function createReadyDesignKnowledgeReader(repo: DesignQueryDeps['repo'], attempts: DesignQueryDeps['attempts']) {
+  function readyDesigns(projectId: string) {
+    const candidates = repo.listKnowledgeDesigns(projectId);
+    if (candidates.length === 0) return [];
+    const ids = candidates.map(({ id }) => id);
+    const counts = new Map(repo.sectionCounts(ids).map((count) => [count.designId, count]));
+    const runs = new Map(repo.latestRuns(ids).map((run) => [run.designId, run]));
+    const summaries = attempts.summaries([...runs.values()].map(({ attemptId }) => attemptId));
+    return candidates.filter((design) => {
+      const count = counts.get(design.id);
+      if (count === undefined) throw new Error(`Design ${design.id} has no selected sections`);
+      const run = runs.get(design.id);
+      return statusOf(design, count, run === undefined ? null : attemptOf(run, summaries)) === DesignStatus.Ready;
+    });
+  }
+
+  return {
+    hasReadyDesign: (projectId: string) => readyDesigns(projectId).length > 0,
+    read(projectId: string, targetSha: string | null): KnowledgeSelection {
+      const ready = readyDesigns(projectId);
+      const latest = ready[0];
+      if (latest === undefined) return { match: DesignKnowledgeMatch.Missing, knowledge: null };
+      const exactIds =
+        targetSha === null
+          ? new Set<string>()
+          : new Set(repo.listKnowledgeDesigns(projectId, targetSha).map(({ id }) => id));
+      const exact = ready.find(({ id }) => exactIds.has(id));
+      return exact === undefined
+        ? { match: DesignKnowledgeMatch.Reference, knowledge: readProjectKnowledge(repo, latest) }
+        : { match: DesignKnowledgeMatch.Exact, knowledge: readProjectKnowledge(repo, exact) };
+    },
+  };
+}
+
+export function createDesignQueries({ repo, projects, attempts, inbox, runs: designRuns }: DesignQueryDeps) {
   return {
     list({ projectId, query, limit, cursor }: ListDesignsQuery): ListDesignsResponse {
       const separator = cursor?.indexOf('.') ?? -1;
@@ -115,7 +159,10 @@ export function createDesignQueries({ repo, projects, attempts, inbox }: DesignQ
       if (design === undefined) throw new AppError(ErrorCode.DesignNotFound, 'Project design not found', { id });
       const sections = repo
         .listSections(id)
-        .map(({ designId: _designId, previous, ...section }) => ({ ...section, hasPrevious: previous !== null }));
+        .map(({ designId: _designId, sourceHashes: _sourceHashes, previous, ...section }) => ({
+          ...section,
+          hasPrevious: previous !== null,
+        }));
       const files = repo.listFiles(id).map(({ designId: _designId, ...file }) => file);
       const diagrams = repo.listDiagrams(id).map(({ designId: _designId, ...diagram }) => diagram);
       const records = repo.listRuns(id);
@@ -126,11 +173,11 @@ export function createDesignQueries({ repo, projects, attempts, inbox }: DesignQ
         latest !== undefined && latestDetails !== null && ACTIVE_ATTEMPT_STATUSES.includes(latestDetails.attempt.status)
           ? latest.id
           : null;
-      const awaitingInput =
-        activeRunId !== null && latest !== undefined && inbox.listOpen({ attemptId: latest.attemptId }).length > 0;
+      const pending =
+        activeRunId !== null && latest !== undefined ? inbox.listOpen({ attemptId: latest.attemptId }) : [];
       const runs = records.map((record) => {
         const { designId: _designId, attemptId: _attemptId, ...run } = record;
-        return { ...run, ...attemptOf(record, summaries), awaitingInput: run.id === activeRunId && awaitingInput };
+        return { ...run, ...attemptOf(record, summaries), awaitingInput: run.id === activeRunId && pending.length > 0 };
       });
       const { projectId } = design;
       const project = projectId === null ? null : projects.getRecord(projectId);
@@ -152,6 +199,8 @@ export function createDesignQueries({ repo, projects, attempts, inbox }: DesignQ
         diagrams,
         runs,
         activeRunId,
+        continuationQuestion: pending.find((item) => item.kind === InboxKind.Question) ?? null,
+        handoffPending: designRuns.hasPendingHandoff(id),
       };
     },
   };

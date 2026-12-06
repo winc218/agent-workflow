@@ -78,7 +78,7 @@
   - **项目级「总是允许」**（D101）：opencode 的「总是允许」只对当前会话生效，且按它的命令前缀表放得很宽（`unzip -l x.jar` → `unzip *`）。用户在「需要你处理」中对 bash 请求选「总是允许」时，后端在回复 opencode 之外，把请求的每条子命令按「程序 + 开头的选项（到第一个不以 `-` 开头的参数为止）+ ` *`」记到该尝试所属项目（`attempts.project_id`）的 `project_bash_rules`（`projectBashPatterns`：`unzip -l x.jar` → `unzip -l *`、`./scripts/mvn.sh -q test 2>&1` → `./scripts/mvn.sh -q *`、`javap -p -cp "$JAR" Foo` → `javap -p -cp *`、`make` → `make *`），所以批准列表不等于批准解压。Git（模型不写 Git，12 §1）与前置变量赋值（`PATH=… mvn -v`，D64）的子命令不记，只留在 opencode 的会话里。项目之后新建的只读会话（规划、评审、研究员、PPT 写作者，以及 `ask` 策略的执行者）带上这些模式（第 4a、6 步）；研究员与 PPT 写作者在项目主仓库中运行（D69），这正是模式要窄的原因。`auto` 策略的执行者本来就放行 Git 以外的命令，规则不变。已在运行的会话不受撤销影响（D35）。没有项目的调试运行不记。
 - 知识研究员（v1.1，18 §5.1）的会话级规则：不带检查命令的 `readonlyBashRules()`；对话打开网络检索时末尾再加 `webfetch *` 与 `websearch *` allow（离线环境只加 `webfetch *`，D168）（agent 规则在前、会话规则在后，最后匹配生效；被整体 deny 的工具不出现在工具列表中，见 §8）。会话目录为项目主仓库，不建 worktree。
 - PPT 写作者（v1.2，23 §7.1）的会话级规则：不带检查命令的 `readonlyBashRules()`，没有网络；会话目录为项目仓库，没有项目时为 `<数据目录>/ppt/blank/`。
-- 项目设计使用 `aw-designer`（44 §7.1）。原生工具限于读文件、路径查找、搜索和会话只读 Bash 规则，不读取项目已保存的 Bash 授权。执行 MCP 仅允许对应尝试的提交工具及 `report_progress`，直接调用其他工具返回 `MCP_TOOL_NOT_ALLOWED`。
+- 项目设计使用 `aw-designer`（44 §7.1）。原生工具限于读文件、路径查找、搜索和会话只读 Bash 规则，不读取项目已保存的 Bash 授权。执行 MCP 允许对应阶段的提交工具、当前设计范围内的 `list_design_files` 和 `read_design_section`、`report_progress` 和当前物理会话的 `recall`。生成、重写章节时还可用 `get_submission_guide` 查询章节提交示例与本次尝试最近的退回原因。内置 `data-explorer` 模板生成或修订章节时，若项目已关联数据库，还可用 `db_list_connections` 和 `db_describe` 核验表、列和索引，权限按实际尝试和当前项目关联核对。直接调用其他内置执行 MCP 工具返回 `MCP_TOOL_NOT_ALLOWED`。用户配置的外部 MCP 依照 OpenCode 的项目及全局权限提供给设计会话。
 - 角色差异不靠多个 agent：会话使用角色的 `base_agent` 对应的 agent（与尝试类型无关：只读的「代码审查」步骤以 reviewer 身份执行 `execute` 尝试，用 `submit_result` 提交报告），角色提示词通过每次 prompt 的 `system` 字段追加，模型通过 prompt 的 `model` 字段指定。因此修改角色无需重启 opencode。评审检查（`review` 尝试）固定使用内置 `reviewer` 角色。
 - **应用助手**（15 §2）：会话 bash 规则统一 `*: ask`，不继承任务的只读命令自动放行；真实 opencode 1.19 的 `head` / `rg` 等命令可能不检查 `external_directory`。原生 `task` 子代理禁用，因为不完整继承父助手权限；应用 `tasks_create` 仍按操作清单的确认策略执行。
 - 修改 `ai.bashPolicy` 对之后新建的会话立即生效，无需重启 opencode。
@@ -128,7 +128,7 @@ MCP 连接在 opencode 内是全局的，请求头无法区分会话，因此：
 | 调用 `submit_plan` / `submit_result` / `submit_review` / `browser_submit_report` 成功 | 尝试 `succeeded`；后端随后中止会话的后续生成（若仍在生成） |
 | `session.idle` 且有未回答的阻塞问题（或待处理的权限请求） | 尝试保持 `running` 但停止计时，节点 `waiting_input`；全部回答后 `prompt_async` 发送答案（`start-answer.md`，多个答案合成一条），节点回到 `running`，重新计时（D46） |
 | `session.idle` 且有已回答但未送达的答案 | 发送答案（会话忙时回答的问题，在下一次空闲时送达） |
-| `session.idle` 且未提交、无问题 | 发送提醒（`nudge.md`，按尝试类型填入对应的提交工具名），`nudges+1`；已提醒 `ATTEMPT_MAX_NUDGES` 次仍空闲 → `failed / ATTEMPT_NO_RESULT` |
+| `session.idle` 且未提交、无问题 | 提醒提交并将 `nudges` 加一。项目设计使用与压缩恢复相同的续作消息，携带目标章节与指定提交工具。达到 `ATTEMPT_MAX_NUDGES` 后仍空闲时，项目设计生成阻塞提问卡，用户回答后继续同一会话；其他尝试进入 `failed / ATTEMPT_NO_RESULT` |
 | `session.status` 为 `retry`（模型服务连不上、5xx、限流，opencode 自己一直重试） | 尝试继续等待，超时暂停并记下剩余时间；会话再次发出请求（`busy`）或有进展时按剩余时间继续计时（D163）。会话流记「模型请求失败，opencode 稍后重试」与原因，同一原因连续重试只记一次 |
 | `session.status` 为 `retry` 且原因为 `SSE read timed out`（模型服务一次回复中途超过 opencode 的 `chunkTimeout` 没有数据，适配层报为 `stalled`） | 会话流记 `model_stalled`；中止这次输出，中止返回且会话空闲后在同一会话发送 `model-stalled.md` 要它分段继续（续写的 `busy` 之前，被中止那一轮的 `MessageAbortedError` 与迟到的空闲都不算），不计提醒次数；超时照常计时（D217） |
 | `session.error` 为 `ContextOverflowError` | 记录上下文超限提示，保留原尝试和超时计时。OpenCode 发送 `session.compacted` 后恢复通常的空闲处理；若还未压缩成功就空闲，以原始错误结束尝试，再按步骤重试预算调度。 |
@@ -150,9 +150,9 @@ MCP 连接在 opencode 内是全局的，请求头无法区分会话，因此：
 
 ### 4.4 受管任务的后台上下文摘要
 
-在已验证的 OpenCode V1 受管尝试与助手会话内，`ai.contextEngine` 先折叠旧工具结果，再应用该物理会话已有的摘要。如果预计输入超过可用输入预算的 75%，插件随预算检查提交已闭合的早期消息。后台作业按 Session 单飞行，仅在模型槽有空位且无人排队时启动。上限未知时继续观测。受管会话估算超限只预警，Provider 确认超窗后按 09 的原会话恢复流程处理，运行中关闭开关仍检查原文预算。
+在已验证的 OpenCode V1 受管尝试与助手会话内，`ai.contextEngine` 在输入预算充足时保留跨批次读取的原文。预计输入超过可用预算的 75% 时，有本会话召回权限的请求先应用能缩短历史的已有摘要。如仍需腾出空间，再从最早的合格读取结果开始折叠，直到回到软阈值或没有可折叠的结果。最新一批工具结果保留原文。投影后仍超过软阈值时，插件随预算检查提交已闭合的早期消息。后台作业按 Session 单飞行，仅在模型槽有空位且无人排队时启动。上限未知时保留读取原文并继续观测。受管会话估算超限只预警，Provider 确认超窗后按 09 的原会话恢复流程处理，运行中关闭开关仍检查原文预算。
 
-Worker 在临时目录中使用本次请求实际选定的模型和对应项目 Provider，禁止工具。每次最多选取 192 KiB 的源文本，有至少 1 KiB 可新收起的内容才生成摘要。下一次消息转换按消息数组定位摘要终点，保留首条任务指令、当前用户指令、最新工具批次、规则、附件及带签名的消息。找不到终点时回到确定性折叠。生成期间的主任务继续执行，取消或结束尝试会中止 Worker。助手摘要可跨回复完成，停止或删除对话会中止 Worker；摘要的读取和清理见 10 §context_summaries。
+Worker 在临时目录中使用本次请求实际选定的模型和对应项目 Provider。它接收折叠前的原文和已应用的摘要，工具权限全部禁用。每次最多选取 192 KiB 的源文本，有至少 1 KiB 可新收起的内容才生成摘要。需要摘要时，消息转换按消息数组定位摘要终点，保留首条任务指令、当前用户指令、最新工具批次、规则、附件及带签名的消息。找不到终点时按本次请求的预算处理读取结果。生成期间的主任务继续执行，取消或结束尝试会中止 Worker。助手摘要可跨回复完成，停止或删除对话会中止 Worker；摘要的读取和清理见 10 §context_summaries。
 
 ## 5. 错误返回格式
 
@@ -178,21 +178,23 @@ Worker 在临时目录中使用本次请求实际选定的模型和对应项目 
 | `delegate_readonly` | execute · review | 把独立的查证问题交给只读会话 |
 | `inspect_delegation` | delegation | 读委派启动时固定的 Git 提交 |
 | `submit_delegation` | delegation | 把只读报告交回父步骤 |
-| `get_submission_guide` | plan / execute / review | 查询当前步骤的提交工具、参数、示例和本次尝试最近一次参数错误 |
+| `get_submission_guide` | plan / execute / review / design_generate / design_revise | 查询当前步骤的提交工具、参数、示例和本次尝试最近一次参数错误 |
 | `submit_plan` | plan | 提交计划 |
 | `submit_result` | execute | 提交节点结果 |
 | `browser_submit_report` | 浏览器测试的 execute | 提交逐项测试结果及证据，参数为 `summary` 和可选的 `notes`。 |
 | `submit_review` | review | 提交评审结论 |
 | `ask_user` | plan · execute | 向用户提问 |
 | `report_progress` | plan · execute · review · research · deck_outline · deck_slides · git_review · commit_message · team_analysis · breakdown · design_outline · design_generate · design_revise · design_review | 上报一句当前进展 |
-| `db_list_connections` | plan · execute · review · research | 列出项目关联的数据库 |
-| `db_describe` | plan · execute · review · research | 查看表结构 |
+| `db_list_connections` | plan · execute · review · research · data-explorer 的 design_generate / design_revise | 列出项目关联的数据库 |
+| `db_describe` | plan · execute · review · research · data-explorer 的 design_generate / design_revise | 查看表结构 |
 | `db_query` | plan · execute · review · research | 只读查询 |
 | `submit_answer` | research | 提交带引用的回答（v1.1 知识问答，18 §6） |
 | `submit_outline` | deck_outline | 提交 PPT 大纲与 AI 的理解（v1.2，23 §7.3） |
 | `submit_slide` | deck_slides | 按页码提交 PPT 的一页（v1.2，23 §7.3） |
+| `read_design_section` | 四种设计会话 | 按当前章节 ID、字段和偏移读取被首轮省略的范围、正文、文件说明或关系图；返回 JSON 文本及下一页偏移。 |
+| `list_design_files` | 四种设计会话 | 按路径子串搜索本次扫描且属于目标范围的文件；用 `nextOffset` 继续同一查询。大纲规划可查询整个扫描范围。 |
 | `submit_design_outline` | design_outline | 提交完整项目设计大纲及章节范围（44 §7.2） |
-| `submit_design_section` | design_generate · design_revise | 逐章提交项目设计正文、文件说明和图，返回剩余章节 ID（44 §7.2） |
+| `submit_design_section` | design_generate · design_revise | 提交本轮一章的正文、子模块功能与证据、文件说明和图，返回剩余章节 ID（44 §7.2） |
 | `submit_design_review` | design_review | 提交独立复审的章节结论和证据（44 §7.2） |
 | `submit_findings` | git_review | 提交 Git 工作台审查的结论与结构化问题（v1.2，27 §4.4） |
 | `submit_commit_message` | commit_message | 提交草拟的提交信息（v1.2，27 §7.3） |
@@ -391,6 +393,18 @@ type HandoffOutput = {
 
 只用于 `git_review` 尝试（Git 工作台的 AI 审查，27 §4.4）。输入：`{ summary: string; findings: Array<{ severity: 'blocker' | 'major' | 'minor'; category: 'correctness' | 'security' | 'performance' | 'maintainability' | 'tests'; path: string; line?: number; end_line?: number; side?: 'new' | 'old'; title: string; description: string; suggestion?: string }> }`（最多 `GIT_REVIEW_FINDINGS_MAX` 个，可以为空）。
 行为：每个问题的文件须在审查开始时记录的改动清单中，行号须在所指版本（`new` 为审查的终点或工作区，`old` 为起点）的文件里；不通过 → `GIT_REVIEW_FINDINGS_INVALID`，`details.problems[]`（08 §5.6，每项带 `index` 与 hint）与 `details.files`；通过 → 写入审查的结论与问题，尝试 `succeeded`，发 `git_review.updated`。
+附加字段均可省略。每项 finding 可用 `affectedImpactIds` 引用同一份报告的影响项。问题 ID 与初始处置状态由服务端生成。
+
+| 字段 | 行为 |
+| --- | --- |
+| `impacts` | 最多 60 项，每项含唯一的 id、targetKind、title、classification、evidenceClass、reason、suggestedChecks，以及可选的 targetId、relPath、evidencePath、lineStart、lineEnd、side。static 必须给出审查对应版本内可读且未排除的文件与有效起止行；inferred 必须说明推断依据。side 默认 new。间接证据可位于未修改的文件。传播关系可选填 `sourcePaths`（本次变更文件，可用旧路径）与 `viaImpactIds`（同一报告的其他前序影响 ID），各最多 60 项。仅经核验的关联才画入传播图 |
+| `regression_checks` | 最多 30 项非空的测试或联调检查。即使 findings 为空也可以提交业务影响与检查清单 |
+| `comparison` | 仅供 compare。传 `{ fromDesignId?, toDesignId?, fromMatch, toMatch, sections, transactions, summary }`。两组条目均为 `{ status, title, fromId?, toId?, fromPath?, toPath?, detail? }`。匹配态、设计 ID 与节点引用须与审查启动时的基线一致。纯源码条目须引用本次 Diff 相应端点的可读、未排除文件。省略整个 comparison 时，报告保留初筛条目并以审查结论作为业务摘要。 |
+
+源码对比条目使用冻结提交上的仓库相对路径。`modified` 和 `unchanged` 同时给出 `fromPath`、`toPath`，重命名分别用旧名和新名。`added` 只给新侧，`removed` 只给旧侧，`uncertain` 至少给一侧。只有引用双端精确对齐初筛行时才复制其节点 ID；业务影响候选的 `targetId` 用于 `impacts`。
+
+越界对比引用、非法对比结构、违规影响证据或无效关联返回 `VALIDATION_FAILED` 和定位到字段的 `issues`，本次提交不落库，模型可在原会话修正并重提。
+
 输出：`{ accepted: true }`
 错误：`GIT_REVIEW_FINDINGS_INVALID`、`VALIDATION_FAILED`、`MCP_RESULT_ALREADY_SUBMITTED`。
 
@@ -537,6 +551,8 @@ export const submitPlanTool = defineMcpTool({
 
 `agent-workflow_get_submission_guide({})` 使用调用会话定位步骤。返回的 `tool` 是正式提交工具的短名，`required` 和 `allowed` 列出必填及可用字段，`parameters` 给出类型与用途，`omit` 列出本步骤应省略的结果字段。首次查询即可得到 `example`。参数校验拒绝保留原错误码和字段路径，同时返回 `guide.remove` 与可修改的示例。查询时可读取本次尝试最近一次拒绝；尝试结束时清除这条临时记录。模型可以继续修正提交。
 
+章节生成与重写使用 `aw-design-analysis` 的完整参数示例，示例中的路径和代码为虚构数据，提交时须替换为本轮核实的内容。源码范围与逐字引用错误在 `details.issues` 中按校验顺序合并，每次最多返回 8 条。每项给出参数位置 `path`、原因 `message`、授权路径 `relPath`、提交的 `lineStart`、`lineEnd` 及实际 `fileLineCount`。可通过指南的 `lastRejection.sourceIssues` 再次查询。回查旧工具输出失败时，按章节授权范围用 `grep` 定位、用 `read` 重读相关行，核准后重提完整章节。
+
 | 步骤 | 正式工具 | 参数示例 |
 | --- | --- | --- |
 | 前端修改、普通开发 | `submit_result` | `{"summary":"已显示今日路线，页面快照中三个停靠点顺序正确。"}` |
@@ -583,7 +599,7 @@ IDEA 联调组可由应用助手通过 `projects_modules` 读取，`tasks_create
 
 ## 审批范围
 
-对话与任务的权限设置仅通过用户界面和对应管理 API 修改。审批员使用独立的临时 OpenCode 会话，全部工具禁用。原生审批和普通应用操作分别核对，应用的 critical 操作仍须人工确认。
+助手对话、任务和知识问答的权限设置仅通过用户界面和对应管理 API 修改。助手创建知识对话时由后端继承可信的助手会话权限，助手工具参数无法设置档位；[知识研究员的只读与来源范围](18-knowledge.md#研究员权限范围)继续生效。审批员使用独立的临时 OpenCode 会话，全部工具禁用。原生审批和普通应用操作分别核对，应用的 critical 操作仍须人工确认。
 
 ### 模型档位
 
@@ -591,13 +607,13 @@ IDEA 联调组可由应用助手通过 `projects_modules` 读取，`tasks_create
 
 ## 项目设计执行工具
 
-`aw-designer` 通过扫描清单分析现有项目，运行在项目目录中；会话采用只读命令规则，关闭编辑、网络、
-子任务和应用助手工具。进展沿用 `report_progress`。协议和各阶段提示词随内置资源分发。
+`aw-designer` 通过扫描清单分析现有项目，运行在项目目录中；会话采用只读命令规则，关闭原生编辑、网页抓取、
+子任务和应用助手工具。设置中「自己的 MCP 工具」沿用 OpenCode 的权限，AICoding 可在原会话执行开始与完成命令。进展沿用 `report_progress`。协议和各阶段提示词随内置资源分发。
 
 | 工具 | 允许的尝试 | 成功结果 |
 | --- | --- | --- |
 | submit_design_outline | design_outline | 校验范围并替换待确认大纲，返回 `{ accepted: true }` |
-| submit_design_section | design_generate、design_revise | 一个事务提交章节、文件详情和图，返回 `{ remainingSectionIds }` |
+| submit_design_section | design_generate、design_revise | 一个事务提交本轮唯一目标章节、子模块功能与证据、交易档案、归属文件和图。交易档案引用本章独立的非空业务流程图，提交成功后档案和图使用同一持久化图 ID。子模块与正文随 previous 一起恢复，返回 `{ remainingSectionIds }` |
 | submit_design_review | design_review | 至少提交一个已抽查章节，逐章写入结论与意见。本轮目标里未抽查的章节回到未复审，返回 `{ accepted: true }` |
 
 模型提交的字段见 [44 §7.2](44-project-design.md#72-执行-mcp-工具)。
